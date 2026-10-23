@@ -22,6 +22,7 @@
       <nav class="feed-tabs" aria-label="Feeds">
         <button class="feed-tab is-active" type="button" data-feed="home" aria-selected="true">Home</button>
         <button class="feed-tab" type="button" data-feed="subscriptions" aria-selected="false">Subscriptions</button>
+        <button class="feed-tab" type="button" data-feed="search" aria-selected="false">Search</button>
       </nav>
 
       <div class="topbar-actions">
@@ -47,8 +48,8 @@
     <section class="toolbar" aria-label="Feed controls">
       <label class="search-box">
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-        <input id="searchInput" type="search" placeholder="Filter titles and channels" autocomplete="off" spellcheck="false">
-        <kbd>/</kbd>
+        <input id="searchInput" type="search" placeholder="Filter titles or search YouTube" autocomplete="off" spellcheck="false">
+        <button class="search-submit" id="searchBtn" type="button" title="Search YouTube (Enter)">Search</button>
       </label>
 
       <label class="select-wrap">
@@ -87,7 +88,7 @@
       <label class="switch">
         <input id="playAfterDownload" type="checkbox" checked>
         <span class="switch-track" aria-hidden="true"><span></span></span>
-        <span>Open in MPV</span>
+        <span>Play after download (MPV)</span>
       </label>
 
       <span class="feed-meta" id="feedMeta"></span>

@@ -1,6 +1,7 @@
 import unittest
 
 from ytmpv.ytdlp import (
+    Ytdlp,
     clean_error,
     format_selector,
     normalize_entry,
@@ -75,6 +76,18 @@ class YtdlpTests(unittest.TestCase):
         text = "\x1b[31mERROR: Video unavailable\x1b[0m\nsome other line"
         self.assertEqual(clean_error(text), "Video unavailable")
         self.assertEqual(clean_error("", "fallback"), "fallback")
+
+    def test_stream_command_pipes_to_stdout(self):
+        command = Ytdlp(binary="sh").stream_command("dQw4w9WgXcQ", "360")
+        self.assertIn("height<=360", command[command.index("-f") + 1])
+        self.assertEqual(command[command.index("-o") + 1], "-")
+        self.assertIn("--merge-output-format", command)
+        self.assertEqual(command[-1], "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+
+    def test_audio_stream_command_skips_merge(self):
+        command = Ytdlp(binary="sh").stream_command("dQw4w9WgXcQ", "audio")
+        self.assertEqual(command[command.index("-f") + 1], "bestaudio/best")
+        self.assertNotIn("--merge-output-format", command)
 
 
 if __name__ == "__main__":

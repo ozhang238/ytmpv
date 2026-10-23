@@ -52,6 +52,7 @@ class FeedResult:
     fetched_at: float
     warning: str = ""
     from_cache: bool = False
+    query: str = ""
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -61,6 +62,7 @@ class FeedResult:
             "fetched_at": self.fetched_at,
             "warning": self.warning,
             "from_cache": self.from_cache,
+            "query": self.query,
         }
 
 
@@ -288,7 +290,63 @@ class Ytdlp:
             warning=warning,
         )
 
-    def resolve_stream(self, video_id: str, quality: str) -> list[str]:
+    def search(self, query: str, limit: int) -> FeedResult:
+        query = " ".join(query.split())
+        if not query:
+            raise ValueError("Search query is required")
+        self.check()
+        command = [
+            *self.base_args(),
+            "--flat-playlist",
+            "--playlist-end",
+            str(limit),
+            "--dump-single-json",
+            f"ytsearch{limit}:{query}",
+        ]
+        try:
+            result = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                timeout=max(self.timeout, 90),
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise YtdlpError("Timed out while searching YouTube") from exc
+        except OSError as exc:
+            raise YtdlpError(f"Could not run yt-dlp: {exc}") from exc
+
+        if result.returncode != 0:
+            raise YtdlpError(clean_error(result.stderr, "Could not search YouTube"))
+        stdout = (result.stdout or "").strip()
+        if not stdout:
+            raise YtdlpError(clean_error(result.stderr, "yt-dlp returned no search results"))
+        try:
+            payload = json.loads(stdout)
+        except json.JSONDecodeError as exc:
+            raise YtdlpError("yt-dlp returned invalid search data") from exc
+        entries = payload.get("entries") if isinstance(payload, dict) else None
+        if not isinstance(entries, list):
+            entries = []
+
+        videos: list[dict[str, object]] = []
+        seen: set[str] = set()
+        for index, entry in enumerate(entries):
+            if not isinstance(entry, dict):
+                continue
+            normalized = normalize_entry(entry, index)
+            if not normalized or normalized["id"] in seen:
+                continue
+            seen.add(str(normalized["id"]))
+            videos.append(normalized)
+        return FeedResult(
+            feed="search",
+            videos=videos,
+            fetched_at=time.time(),
+            query=query,
+        )
+
+    def stream_command(self, video_id: str, quality: str) -> list[str]:
         self.check()
         validate_video_id(video_id)
         selector = format_selector(quality)
@@ -297,31 +355,17 @@ class Ytdlp:
         command = [
             *self.base_args(),
             "--no-playlist",
-            "--get-url",
+            "--no-mtime",
+            "--no-progress",
             "-f",
             selector,
-            f"https://www.youtube.com/watch?v={video_id}",
+            "-o",
+            "-",
         ]
-        try:
-            result = subprocess.run(
-                command,
-                capture_output=True,
-                text=True,
-                timeout=180,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise YtdlpError("Timed out while resolving the stream") from exc
-        except OSError as exc:
-            raise YtdlpError(f"Could not run yt-dlp: {exc}") from exc
-
-        if result.returncode != 0:
-            raise YtdlpError(clean_error(result.stderr, "Could not resolve the stream"))
-
-        urls = [line.strip() for line in (result.stdout or "").splitlines() if line.strip()]
-        if not urls:
-            raise YtdlpError(clean_error(result.stderr, "No playable stream was returned"))
-        return urls
+        if quality != "audio":
+            command.extend(["--merge-output-format", "mkv"])
+        command.append(f"https://www.youtube.com/watch?v={video_id}")
+        return command
 
     def download_command(
         self,

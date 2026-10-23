@@ -1270,3 +1270,23 @@ svg {
     transition-duration: 0.01ms !important;
   }
 }
+
+.search-submit {
+  flex: none;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  color: var(--muted);
+  background: rgba(255, 255, 255, 0.035);
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 620;
+  transition: color 140ms ease, border-color 140ms ease, background 140ms ease;
+}
+
+.search-submit:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+  background: rgba(255, 255, 255, 0.07);
+}

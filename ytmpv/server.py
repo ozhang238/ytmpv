@@ -41,27 +41,38 @@ class FeedService:
         self.ttl = ttl
         self.cache: dict[str, FeedResult] = {}
         self.lock = threading.Lock()
-        self.fetch_locks = {
-            "home": threading.Lock(),
-            "subscriptions": threading.Lock(),
-        }
+        self.fetch_locks: dict[str, threading.Lock] = {}
 
-    def get(self, feed: str, limit: int, force: bool = False) -> FeedResult:
+    def _cache_key(self, feed: str, query: str) -> str:
+        return f"search:{query.casefold()}" if feed == "search" else feed
+
+    def get(
+        self,
+        feed: str,
+        limit: int,
+        force: bool = False,
+        query: str = "",
+    ) -> FeedResult:
+        key = self._cache_key(feed, query)
         now = time.time()
         with self.lock:
-            cached = self.cache.get(feed)
+            cached = self.cache.get(key)
+            fetch_lock = self.fetch_locks.setdefault(key, threading.Lock())
         if cached and not force and now - cached.fetched_at < self.ttl:
             return dataclasses.replace(cached, from_cache=True)
 
-        with self.fetch_locks[feed]:
+        with fetch_lock:
             with self.lock:
-                cached = self.cache.get(feed)
+                cached = self.cache.get(key)
             now = time.time()
             if cached and not force and now - cached.fetched_at < self.ttl:
                 return dataclasses.replace(cached, from_cache=True)
 
             try:
-                result = self.ytdlp.fetch_feed(feed, limit)
+                if feed == "search":
+                    result = self.ytdlp.search(query, limit)
+                else:
+                    result = self.ytdlp.fetch_feed(feed, limit)
             except YtdlpError as exc:
                 if cached:
                     stale = dataclasses.replace(
@@ -72,7 +83,7 @@ class FeedService:
                     return stale
                 raise
             with self.lock:
-                self.cache[feed] = result
+                self.cache[key] = result
             return result
 
 
@@ -220,8 +231,15 @@ def create_handler(state: AppState):
 
         def _handle_feed(self, query: dict[str, list[str]]) -> None:
             feed = (query.get("feed") or ["home"])[0]
-            if feed not in {"home", "subscriptions"}:
+            if feed not in {"home", "subscriptions", "search"}:
                 self._send_error_json("Unknown feed", HTTPStatus.BAD_REQUEST)
+                return
+            search_query = " ".join((query.get("q") or [""])[0].split())
+            if feed == "search" and not search_query:
+                self._send_error_json("Search query is required", HTTPStatus.BAD_REQUEST)
+                return
+            if len(search_query) > 200:
+                self._send_error_json("Search query is too long", HTTPStatus.BAD_REQUEST)
                 return
             try:
                 limit = int((query.get("limit") or [str(state.config.feed_limit)])[0])
@@ -230,7 +248,7 @@ def create_handler(state: AppState):
             limit = max(1, min(limit, 100))
             force = (query.get("refresh") or ["0"])[0] in {"1", "true", "yes"}
             try:
-                result = state.feeds.get(feed, limit, force)
+                result = state.feeds.get(feed, limit, force, search_query)
             except YtdlpError as exc:
                 self._send_error_json(str(exc), HTTPStatus.BAD_GATEWAY)
                 return
@@ -340,12 +358,12 @@ def create_handler(state: AppState):
             if quality == "audio":
                 quality = "best"
             try:
-                urls = state.ytdlp.resolve_stream(video_id, quality)
-                state.mpv.launch(urls[0], title, audio_url=urls[1] if len(urls) > 1 else "")
+                command = state.ytdlp.stream_command(video_id, quality)
+                state.mpv.play_stream(command, title)
             except (ValueError, YtdlpError, MpvError) as exc:
                 self._send_error_json(str(exc), HTTPStatus.BAD_GATEWAY)
                 return
-            self._send_json({"ok": True, "urls": len(urls)})
+            self._send_json({"ok": True, "mode": "stream"})
 
         def _open_download_dir(self) -> None:
             directory = state.config.download_dir.expanduser()

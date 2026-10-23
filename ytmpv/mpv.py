@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import logging
 import shutil
 import subprocess
 import threading
+from collections import deque
 from pathlib import Path
+
+
+logger = logging.getLogger(__name__)
 
 
 class MpvError(RuntimeError):
@@ -64,3 +69,74 @@ class Mpv:
                 previous for previous in self._processes if previous.poll() is None
             ]
             self._processes.append(process)
+
+    def play_stream(self, source_command: list[str], title: str = "") -> None:
+        self.check()
+        if not source_command:
+            raise MpvError("No stream command was provided")
+        try:
+            source = subprocess.Popen(
+                source_command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            raise MpvError(f"Could not start yt-dlp: {exc}") from exc
+        if source.stdout is None or source.stderr is None:
+            source.terminate()
+            raise MpvError("Could not capture the yt-dlp stream")
+
+        command = [
+            self.binary,
+            "--no-terminal",
+            "--really-quiet",
+            "--force-media-title=" + (title or "ytmpv"),
+            "-",
+        ]
+        try:
+            player = subprocess.Popen(
+                command,
+                stdin=source.stdout,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            source.terminate()
+            source.wait(timeout=5)
+            raise MpvError(f"Could not launch mpv: {exc}") from exc
+        source.stdout.close()
+
+        with self._lock:
+            self._processes = [
+                previous for previous in self._processes if previous.poll() is None
+            ]
+            self._processes.extend([source, player])
+
+        threading.Thread(
+            target=self._drain_source,
+            args=(source,),
+            daemon=True,
+            name="ytmpv-stream-log",
+        ).start()
+
+    @staticmethod
+    def _drain_source(process: subprocess.Popen) -> None:
+        if process.stderr is None:
+            return
+        tail: deque[str] = deque(maxlen=8)
+        try:
+            for raw_line in process.stderr:
+                line = raw_line.decode("utf-8", "replace").strip()
+                if line:
+                    tail.append(line)
+        except OSError:
+            pass
+        try:
+            returncode = process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            returncode = process.poll()
+        if returncode not in (0, None):
+            logger.debug("yt-dlp stream ended with %s: %s", returncode, " | ".join(tail))

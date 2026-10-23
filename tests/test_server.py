@@ -1,6 +1,7 @@
 import json
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -9,6 +10,7 @@ from pathlib import Path
 from ytmpv.auth import AuthSource
 from ytmpv.downloads import Job
 from ytmpv.server import AppConfig, build_server
+from ytmpv.ytdlp import FeedResult
 
 
 class ServerTests(unittest.TestCase):
@@ -89,18 +91,15 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(error.code, 400)
 
     def test_stream_launches_mpv(self):
-        original = self.state.ytdlp.resolve_stream
-        self.state.ytdlp.resolve_stream = lambda video_id, quality: [
-            "https://example.com/video",
-            "https://example.com/audio",
-        ]
-        self.addCleanup(setattr, self.state.ytdlp, "resolve_stream", original)
+        original = self.state.ytdlp.stream_command
+        self.state.ytdlp.stream_command = lambda video_id, quality: ["sh", "-c", "exit 0"]
+        self.addCleanup(setattr, self.state.ytdlp, "stream_command", original)
         status, payload = self.post(
             "/api/stream",
             {"video_id": "uPOLtwCXjpc", "quality": "360", "title": "Test"},
         )
         self.assertEqual(status, 200)
-        self.assertEqual(payload["urls"], 2)
+        self.assertEqual(payload["mode"], "stream")
 
     def test_play_completed_job(self):
         clip = Path(self.tmp.name) / "clip.mkv"
@@ -121,6 +120,39 @@ class ServerTests(unittest.TestCase):
         status, payload = self.post(f"/api/jobs/{job.id}/play", {})
         self.assertEqual(status, 200)
         self.assertTrue(payload["ok"])
+
+    def test_search_feed(self):
+        original = self.state.ytdlp.search
+
+        def fake_search(query, limit):
+            return FeedResult(
+                feed="search",
+                videos=[
+                    {
+                        "id": "uPOLtwCXjpc",
+                        "title": f"Result for {query}",
+                        "channel": "Channel",
+                    }
+                ],
+                fetched_at=time.time(),
+                query=query,
+            )
+
+        self.state.ytdlp.search = fake_search
+        self.addCleanup(setattr, self.state.ytdlp, "search", original)
+        status, body = self.get("/api/feed?feed=search&q=table%20tennis")
+        self.assertEqual(status, 200)
+        payload = json.loads(body)
+        self.assertEqual(payload["feed"], "search")
+        self.assertEqual(payload["query"], "table tennis")
+        self.assertEqual(payload["count"], 1)
+
+    def test_search_requires_query(self):
+        with self.assertRaises(urllib.error.HTTPError) as context:
+            self.get("/api/feed?feed=search")
+        error = context.exception
+        self.addCleanup(error.close)
+        self.assertEqual(error.code, 400)
 
     def test_download_rejects_unknown_quality(self):
         status, payload = self.post(

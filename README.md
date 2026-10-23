@@ -13,7 +13,7 @@ The interface is a thumbnail grid with titles, channels, durations, feed sorting
 - Group by channel and filter by title or channel.
 - Choose download quality from best available down to 360p, or extract MP3 audio.
 - Live download progress with speed, ETA, cancellation, and recent-download playback.
-- Play directly in MPV at the selected resolution, including separate video/audio streams.
+- Play directly in MPV at the selected resolution, streamed through yt-dlp without waiting for the full download.
 - Optional automatic MPV playback after a download completes.
 - No Node.js, no build step, and no Python third-party packages.
 
@@ -98,7 +98,7 @@ Environment equivalents: `YTMPV_HOST`, `YTMPV_PORT`, `YTMPV_DOWNLOAD_DIR`, `YTMP
 - The home feed comes from YouTube's recommended feed endpoint through `yt-dlp`.
 - The subscriptions feed comes from YouTube's subscription feed endpoint through `yt-dlp`.
 - yt-dlp reads cookies from your browser for personalization and video access.
-- Playback resolves stream URLs with yt-dlp and launches a detached MPV process. Split video/audio streams are passed to MPV as a video file plus an external audio file.
+- Playback runs yt-dlp as a detached process, pipes its merged output into a detached MPV process, and reports launch failures immediately.
 - Downloads run in background workers, two at a time, with progress parsed from yt-dlp's JSON progress output. MPV starts on the finished file when requested.
 - Feed results are cached for five minutes; the refresh button forces a new request.
 

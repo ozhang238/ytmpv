@@ -6,6 +6,7 @@ const ICONS = {
   download: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0 4-4m-4 4-4-4M5 21h14"/></svg>',
   cancel: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>',
   folder: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h6l2 2h10v10H3V7Z"/></svg>',
+  search: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>',
 };
 
 const STORAGE = {
@@ -38,6 +39,7 @@ const state = {
   status: null,
   jobs: [],
   query: "",
+  searchQuery: "",
   sort: stored(STORAGE.sort, "feed"),
   group: stored(STORAGE.group, "none"),
   quality: stored(STORAGE.quality, "best"),
@@ -55,6 +57,7 @@ const elements = {
   authLabel: $("#authLabel"),
   notice: $("#notice"),
   searchInput: $("#searchInput"),
+  searchBtn: $("#searchBtn"),
   sortSelect: $("#sortSelect"),
   groupSelect: $("#groupSelect"),
   qualitySelect: $("#qualitySelect"),
@@ -324,7 +327,7 @@ function createCard(video, index) {
   const actions = document.createElement("div");
   actions.className = "thumb-actions";
   actions.append(
-    createButton("Play", "play", "play", true),
+    createButton("Watch", "play", "play", true),
     createButton("Download", "download", "download"),
   );
 
@@ -366,12 +369,12 @@ function createCard(video, index) {
   return card;
 }
 
-function emptyState(title, text, command = "") {
+function emptyState(title, text, command = "", iconName = "play") {
   const wrapper = document.createElement("section");
   wrapper.className = "empty-state";
   const iconBox = document.createElement("span");
   iconBox.className = "empty-icon";
-  const glyph = icon("play");
+  const glyph = icon(iconName);
   if (glyph) iconBox.append(glyph);
   const heading = document.createElement("h2");
   heading.textContent = title;
@@ -400,7 +403,16 @@ function renderFeed() {
   const sorted = sortedVideos(filtered);
 
   if (!sorted.length) {
-    if (state.videos.length === 0) {
+    if (state.videos.length === 0 && state.feedData.feed === "search") {
+      elements.feedContent.append(
+        emptyState(
+          "No results",
+          `Nothing on YouTube matched “${state.feedData.query}”.`,
+          "",
+          "search",
+        ),
+      );
+    } else if (state.videos.length === 0) {
       const configured = state.feedData.auth?.configured;
       const command = configured
         ? ""
@@ -471,12 +483,42 @@ function renderFeedMeta() {
     minute: "2-digit",
   });
   const count = state.query ? `${visible} of ${total}` : `${total}`;
+  if (state.feedData.feed === "search") {
+    elements.feedMeta.textContent = `${count} result${total === 1 ? "" : "s"} for “${
+      state.feedData.query
+    }” · updated ${time}${state.feedData.from_cache ? " · cached" : ""}`;
+    return;
+  }
   elements.feedMeta.textContent = `${count} video${total === 1 ? "" : "s"} · updated ${time}${
     state.feedData.from_cache ? " · cached" : ""
   }`;
 }
 
+function updateSearchUi() {
+  const searching = state.feed === "search";
+  elements.searchInput.placeholder = searching
+    ? "Filter results or search YouTube again"
+    : "Filter titles or search YouTube";
+}
+
+function renderSearchPrompt(focus = false) {
+  elements.feedContent.replaceChildren(
+    emptyState(
+      "Search YouTube",
+      "Type a query in the search box and press Enter to search all of YouTube.",
+      "",
+      "search",
+    ),
+  );
+  elements.feedMeta.textContent = "";
+  if (focus) elements.searchInput.focus();
+}
+
 async function loadFeed(refresh = false) {
+  if (state.feed === "search" && !state.searchQuery) {
+    renderSearchPrompt(true);
+    return;
+  }
   if (state.loading) return;
   state.loading = true;
   const requestId = ++state.feedRequest;
@@ -484,9 +526,12 @@ async function loadFeed(refresh = false) {
   elements.refreshBtn.disabled = true;
   renderSkeletons();
   try {
-    const data = await api(
-      `/api/feed?feed=${encodeURIComponent(state.feed)}&refresh=${refresh ? "1" : "0"}`,
-    );
+    const params = new URLSearchParams({
+      feed: state.feed,
+      refresh: refresh ? "1" : "0",
+    });
+    if (state.feed === "search") params.set("q", state.searchQuery);
+    const data = await api(`/api/feed?${params.toString()}`);
     if (requestId !== state.feedRequest) return;
     state.feedData = data;
     state.videos = data.videos;
@@ -511,18 +556,51 @@ async function loadFeed(refresh = false) {
   }
 }
 
-function setFeed(feed) {
-  if (state.feed === feed) return;
-  state.feed = feed;
-  state.feedData = null;
-  state.videos = [];
-  state.loading = false;
-  state.feedRequest += 1;
+function selectFeedTab(feed) {
   for (const tab of elements.feedTabs) {
     const active = tab.dataset.feed === feed;
     tab.classList.toggle("is-active", active);
     tab.setAttribute("aria-selected", String(active));
   }
+}
+
+function setFeed(feed) {
+  if (state.feed === feed) {
+    if (feed === "search") loadFeed();
+    return;
+  }
+  state.feed = feed;
+  state.feedData = null;
+  state.videos = [];
+  state.loading = false;
+  state.feedRequest += 1;
+  selectFeedTab(feed);
+  updateSearchUi();
+  updateNotice();
+  if (feed === "search" && !state.searchQuery) {
+    renderSearchPrompt(true);
+    return;
+  }
+  loadFeed();
+}
+
+function runSearch() {
+  const query = elements.searchInput.value.trim();
+  if (!query) {
+    elements.searchInput.focus();
+    showToast("Type a query to search YouTube", "error");
+    return;
+  }
+  state.searchQuery = query;
+  state.query = "";
+  state.feedData = null;
+  state.videos = [];
+  state.loading = false;
+  state.feedRequest += 1;
+  elements.searchInput.value = "";
+  if (state.feed !== "search") state.feed = "search";
+  selectFeedTab("search");
+  updateSearchUi();
   updateNotice();
   loadFeed();
 }
@@ -790,6 +868,14 @@ function initializeControls() {
     renderFeedMeta();
   });
 
+  elements.searchInput.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter") return;
+    event.preventDefault();
+    runSearch();
+  });
+
+  elements.searchBtn.addEventListener("click", runSearch);
+
   elements.sortSelect.addEventListener("change", () => {
     state.sort = elements.sortSelect.value;
     store(STORAGE.sort, state.sort);
@@ -811,6 +897,7 @@ function initializeControls() {
     state.playAfterDownload = elements.playAfterDownload.checked;
     store(STORAGE.play, state.playAfterDownload ? "1" : "0");
   });
+
 
   elements.feedContent.addEventListener("click", (event) => {
     const button = event.target.closest("[data-action]");
@@ -901,6 +988,7 @@ function initializeControls() {
 }
 
 initializeControls();
+updateSearchUi();
 renderSkeletons();
 loadStatus();
 loadFeed();
