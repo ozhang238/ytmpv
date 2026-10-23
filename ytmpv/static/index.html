@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>ytmpv</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/" aria-label="ytmpv home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5L8 5.5Z"/></svg>
+        </span>
+        <span class="brand-name">ytmpv</span>
+      </a>
+
+      <nav class="feed-tabs" aria-label="Feeds">
+        <button class="feed-tab is-active" type="button" data-feed="home" aria-selected="true">Home</button>
+        <button class="feed-tab" type="button" data-feed="subscriptions" aria-selected="false">Subscriptions</button>
+      </nav>
+
+      <div class="topbar-actions">
+        <span class="auth-badge" id="authBadge" title="Cookie source">
+          <span class="status-dot"></span>
+          <span id="authLabel">Checking cookies</span>
+        </span>
+        <button class="icon-button" id="refreshBtn" type="button" title="Refresh feed" aria-label="Refresh feed">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.34 5.66M20 4v7h-7"/></svg>
+        </button>
+        <button class="downloads-button" id="downloadsBtn" type="button" aria-expanded="false" aria-controls="jobsPanel">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0 4-4m-4 4-4-4M5 21h14"/></svg>
+          <span>Downloads</span>
+          <span class="job-count" id="jobCount" hidden>0</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="main">
+    <section class="notice" id="notice" hidden></section>
+
+    <section class="toolbar" aria-label="Feed controls">
+      <label class="search-box">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        <input id="searchInput" type="search" placeholder="Filter titles and channels" autocomplete="off" spellcheck="false">
+        <kbd>/</kbd>
+      </label>
+
+      <label class="select-wrap">
+        <span>Sort</span>
+        <select id="sortSelect">
+          <option value="feed">Feed order</option>
+          <option value="title">Title A–Z</option>
+          <option value="channel">Channel A–Z</option>
+          <option value="duration-desc">Longest first</option>
+          <option value="duration-asc">Shortest first</option>
+        </select>
+      </label>
+
+      <label class="select-wrap">
+        <span>Group</span>
+        <select id="groupSelect">
+          <option value="none">None</option>
+          <option value="channel">Channel</option>
+        </select>
+      </label>
+
+      <label class="select-wrap">
+        <span>Quality</span>
+        <select id="qualitySelect">
+          <option value="best">Best available</option>
+          <option value="2160">2160p</option>
+          <option value="1440">1440p</option>
+          <option value="1080">1080p</option>
+          <option value="720">720p</option>
+          <option value="480">480p</option>
+          <option value="360">360p</option>
+          <option value="audio">Audio · MP3</option>
+        </select>
+      </label>
+
+      <label class="switch">
+        <input id="playAfterDownload" type="checkbox" checked>
+        <span class="switch-track" aria-hidden="true"><span></span></span>
+        <span>Open in MPV</span>
+      </label>
+
+      <span class="feed-meta" id="feedMeta"></span>
+    </section>
+
+    <div id="feedContent" aria-live="polite">
+      <div class="skeleton-grid" id="skeletonGrid"></div>
+    </div>
+  </main>
+
+  <div class="scrim" id="scrim" hidden></div>
+
+  <aside class="jobs-panel" id="jobsPanel" aria-hidden="true" aria-labelledby="jobsTitle">
+    <div class="jobs-head">
+      <div>
+        <h2 id="jobsTitle">Downloads</h2>
+        <p id="jobsSubtitle">Nothing queued</p>
+      </div>
+      <button class="icon-button" id="closeJobsBtn" type="button" title="Close downloads" aria-label="Close downloads">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+      </button>
+    </div>
+    <div class="jobs-tools">
+      <button class="text-button" id="openFolderBtn" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h6l2 2h10v10H3V7Z"/></svg>
+        Open folder
+      </button>
+      <button class="text-button" id="clearJobsBtn" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3m-8 0 1 13h8l1-13"/></svg>
+        Clear finished
+      </button>
+    </div>
+    <div class="jobs-list" id="jobsList"></div>
+    <div class="jobs-empty" id="jobsEmpty">
+      <span class="empty-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><path d="M12 3v12m0 0 4-4m-4 4-4-4M5 21h14"/></svg>
+      </span>
+      <strong>No downloads yet</strong>
+      <span>Downloaded videos appear here with live progress.</span>
+    </div>
+  </aside>
+
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+</body>
+</html>

@@ -1,0 +1,907 @@
+const $ = (selector, root = document) => root.querySelector(selector);
+const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
+
+const ICONS = {
+  play: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l10.5-6.5L8 5.5Z" fill="currentColor" stroke="none"/></svg>',
+  download: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0 4-4m-4 4-4-4M5 21h14"/></svg>',
+  cancel: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>',
+  folder: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h6l2 2h10v10H3V7Z"/></svg>',
+};
+
+const STORAGE = {
+  sort: "ytmpv.sort",
+  group: "ytmpv.group",
+  quality: "ytmpv.quality",
+  play: "ytmpv.play",
+};
+
+function stored(key, fallback) {
+  try {
+    return localStorage.getItem(key) || fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function store(key, value) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    return;
+  }
+}
+
+const state = {
+  feed: "home",
+  videos: [],
+  feedData: null,
+  status: null,
+  jobs: [],
+  query: "",
+  sort: stored(STORAGE.sort, "feed"),
+  group: stored(STORAGE.group, "none"),
+  quality: stored(STORAGE.quality, "best"),
+  playAfterDownload: stored(STORAGE.play, "1") === "1",
+  loading: false,
+  feedRequest: 0,
+  jobsBusy: false,
+};
+
+const elements = {
+  feedTabs: $$(".feed-tab"),
+  refreshBtn: $("#refreshBtn"),
+  downloadsBtn: $("#downloadsBtn"),
+  authBadge: $("#authBadge"),
+  authLabel: $("#authLabel"),
+  notice: $("#notice"),
+  searchInput: $("#searchInput"),
+  sortSelect: $("#sortSelect"),
+  groupSelect: $("#groupSelect"),
+  qualitySelect: $("#qualitySelect"),
+  playAfterDownload: $("#playAfterDownload"),
+  feedMeta: $("#feedMeta"),
+  feedContent: $("#feedContent"),
+  jobsPanel: $("#jobsPanel"),
+  jobsList: $("#jobsList"),
+  jobsEmpty: $("#jobsEmpty"),
+  jobsSubtitle: $("#jobsSubtitle"),
+  jobCount: $("#jobCount"),
+  closeJobsBtn: $("#closeJobsBtn"),
+  openFolderBtn: $("#openFolderBtn"),
+  clearJobsBtn: $("#clearJobsBtn"),
+  scrim: $("#scrim"),
+  toasts: $("#toasts"),
+};
+
+async function api(path, options = {}) {
+  const config = { ...options };
+  config.headers = { ...(options.headers || {}) };
+  if (config.body) {
+    config.headers["Content-Type"] = "application/json";
+  }
+  const response = await fetch(path, config);
+  let data = null;
+  try {
+    data = await response.json();
+  } catch {
+    data = null;
+  }
+  if (!response.ok) {
+    throw new Error((data && data.error) || `Request failed (${response.status})`);
+  }
+  return data;
+}
+
+function icon(name) {
+  const template = document.createElement("template");
+  template.innerHTML = ICONS[name] || "";
+  return template.content.firstElementChild;
+}
+
+function showToast(message, kind = "") {
+  const toast = document.createElement("div");
+  toast.className = `toast${kind ? ` is-${kind}` : ""}`;
+  toast.textContent = message;
+  elements.toasts.append(toast);
+  window.setTimeout(() => {
+    toast.style.opacity = "0";
+    toast.style.transform = "translateY(5px)";
+    window.setTimeout(() => toast.remove(), 220);
+  }, 4200);
+}
+
+function formatDuration(seconds) {
+  if (seconds === null || seconds === undefined) return "";
+  const total = Math.max(0, Math.floor(Number(seconds)));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (hours > 0) {
+    return `${hours}:${String(minutes).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+  }
+  return `${minutes}:${String(secs).padStart(2, "0")}`;
+}
+
+function formatBytes(bytes) {
+  if (!bytes && bytes !== 0) return "";
+  const units = ["B", "KB", "MB", "GB"];
+  let value = Number(bytes);
+  let unit = 0;
+  while (value >= 1000 && unit < units.length - 1) {
+    value /= 1000;
+    unit += 1;
+  }
+  return `${value >= 100 ? value.toFixed(0) : value.toFixed(1)} ${units[unit]}`;
+}
+
+function formatEta(seconds) {
+  if (seconds === null || seconds === undefined) return "";
+  const total = Math.max(0, Math.floor(Number(seconds)));
+  const minutes = Math.floor(total / 60);
+  const secs = total % 60;
+  return `${minutes}:${String(secs).padStart(2, "0")}`;
+}
+
+function hashHue(text) {
+  let hash = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    hash = (hash * 31 + text.charCodeAt(index)) >>> 0;
+  }
+  return hash % 360;
+}
+
+function channelAvatar(name) {
+  const avatar = document.createElement("span");
+  avatar.className = "channel-avatar";
+  avatar.style.setProperty("--avatar-hue", String(hashHue(name || "YouTube")));
+  avatar.textContent = (name || "Y").trim().charAt(0).toUpperCase();
+  avatar.setAttribute("aria-hidden", "true");
+  return avatar;
+}
+
+function setNotice(message, kind = "") {
+  elements.notice.replaceChildren();
+  if (!message) {
+    elements.notice.hidden = true;
+    return;
+  }
+  elements.notice.hidden = false;
+  elements.notice.className = `notice${kind ? ` is-${kind}` : ""}`;
+  const strong = document.createElement("strong");
+  strong.textContent = message.title;
+  const text = document.createElement("span");
+  text.textContent = ` ${message.text}`;
+  elements.notice.append(strong, text);
+  if (message.command) {
+    const code = document.createElement("code");
+    code.textContent = message.command;
+    elements.notice.append(document.createElement("br"), code);
+  }
+}
+
+function updateNotice() {
+  if (state.feedData?.warning) {
+    const noAuth = state.feedData.auth && state.feedData.auth.configured === false;
+    setNotice({
+      title: "Feed unavailable.",
+      text: state.feedData.warning,
+      command: noAuth
+        ? "python3 -m ytmpv --cookies-from-browser 'firefox:/path/to/profile'"
+        : "",
+    });
+    return;
+  }
+  if (state.status && !state.status.mpv.available) {
+    setNotice({
+      title: "mpv not found.",
+      text: "Downloads still work, but streaming and automatic playback are disabled.",
+    });
+    return;
+  }
+  setNotice(null);
+}
+
+async function loadStatus() {
+  try {
+    const status = await api("/api/status");
+    state.status = status;
+    const configured = status.auth.configured;
+    elements.authBadge.className = `auth-badge ${configured ? "is-ok" : "is-warn"}`;
+    elements.authLabel.textContent = status.auth.label;
+    elements.authBadge.title = `${status.auth.label} · ${status.yt_dlp.version || "yt-dlp"}`;
+    const mpvAvailable = Boolean(status.mpv.available);
+    elements.playAfterDownload.disabled = !mpvAvailable;
+    elements.playAfterDownload.closest(".switch").classList.toggle("is-disabled", !mpvAvailable);
+    elements.playAfterDownload.checked = mpvAvailable && state.playAfterDownload;
+    updateNotice();
+  } catch (error) {
+    elements.authBadge.className = "auth-badge is-warn";
+    elements.authLabel.textContent = "Status unavailable";
+    showToast(error.message, "error");
+  }
+}
+
+function renderSkeletons() {
+  elements.feedContent.innerHTML = "";
+  const grid = document.createElement("div");
+  grid.className = "skeleton-grid";
+  for (let index = 0; index < 12; index += 1) {
+    const card = document.createElement("div");
+    card.className = "skeleton-card";
+    const thumb = document.createElement("div");
+    thumb.className = "skeleton-thumb";
+    const line = document.createElement("div");
+    line.className = "skeleton-line";
+    const shortLine = document.createElement("div");
+    shortLine.className = "skeleton-line short";
+    card.append(thumb, line, shortLine);
+    grid.append(card);
+  }
+  elements.feedContent.append(grid);
+}
+
+function sortedVideos(videos) {
+  const sorted = [...videos];
+  const byTitle = (a, b) => a.title.localeCompare(b.title, undefined, { sensitivity: "base" });
+  const byChannel = (a, b) =>
+    a.channel.localeCompare(b.channel, undefined, { sensitivity: "base" }) || byTitle(a, b);
+  switch (state.sort) {
+    case "title":
+      sorted.sort(byTitle);
+      break;
+    case "channel":
+      sorted.sort(byChannel);
+      break;
+    case "duration-desc":
+      sorted.sort((a, b) => (b.duration || -1) - (a.duration || -1));
+      break;
+    case "duration-asc":
+      sorted.sort((a, b) => {
+        if (a.duration === null) return 1;
+        if (b.duration === null) return -1;
+        return a.duration - b.duration;
+      });
+      break;
+    default:
+      sorted.sort((a, b) => a.feed_index - b.feed_index);
+      break;
+  }
+  return sorted;
+}
+
+function createButton(label, iconName, action, primary = false) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = `action${primary ? " primary" : ""}`;
+  button.dataset.action = action;
+  if (iconName) {
+    const glyph = icon(iconName);
+    if (glyph) button.append(glyph);
+  }
+  const text = document.createElement("span");
+  text.textContent = label;
+  button.append(text);
+  return button;
+}
+
+function createCard(video, index) {
+  const card = document.createElement("article");
+  card.className = "card";
+  card.dataset.id = video.id;
+  card.style.animationDelay = `${Math.min(index * 7, 180)}ms`;
+
+  const thumb = document.createElement("div");
+  thumb.className = "thumb";
+
+  const image = document.createElement("img");
+  image.src = video.thumbnail;
+  image.alt = "";
+  image.loading = "lazy";
+  image.decoding = "async";
+  image.referrerPolicy = "no-referrer";
+  image.addEventListener(
+    "error",
+    () => {
+      image.remove();
+    },
+    { once: true },
+  );
+
+  const shade = document.createElement("span");
+  shade.className = "thumb-shade";
+
+  const hit = document.createElement("button");
+  hit.type = "button";
+  hit.className = "thumb-hit";
+  hit.dataset.action = "play";
+  hit.setAttribute("aria-label", `Play ${video.title} in MPV`);
+
+  const isLive = video.live_status === "is_live";
+  const duration = document.createElement("span");
+  duration.className = `duration-badge${isLive ? " is-hidden" : ""}`;
+  duration.textContent = formatDuration(video.duration);
+
+  const actions = document.createElement("div");
+  actions.className = "thumb-actions";
+  actions.append(
+    createButton("Play", "play", "play", true),
+    createButton("Download", "download", "download"),
+  );
+
+  thumb.append(image, shade, hit);
+  if (isLive) {
+    const live = document.createElement("span");
+    live.className = "live-badge";
+    live.textContent = "Live";
+    thumb.append(live);
+  }
+  if (duration.textContent) {
+    thumb.append(duration);
+  }
+  thumb.append(actions);
+
+  const body = document.createElement("div");
+  body.className = "card-body";
+
+  const title = document.createElement("h3");
+  title.className = "card-title";
+  title.textContent = video.title;
+
+  const channelRow = document.createElement("div");
+  channelRow.className = "channel-row";
+  const channel = document.createElement("span");
+  channel.className = "channel-name";
+  channel.textContent = video.channel;
+  channelRow.append(channelAvatar(video.channel), channel);
+
+  const meta = document.createElement("div");
+  meta.className = "video-meta";
+  const parts = ["YouTube"];
+  if (duration.textContent) parts.push(duration.textContent);
+  if (isLive) parts.push("Live now");
+  meta.textContent = parts.join(" · ");
+
+  body.append(title, channelRow, meta);
+  card.append(thumb, body);
+  return card;
+}
+
+function emptyState(title, text, command = "") {
+  const wrapper = document.createElement("section");
+  wrapper.className = "empty-state";
+  const iconBox = document.createElement("span");
+  iconBox.className = "empty-icon";
+  const glyph = icon("play");
+  if (glyph) iconBox.append(glyph);
+  const heading = document.createElement("h2");
+  heading.textContent = title;
+  const paragraph = document.createElement("p");
+  paragraph.textContent = text;
+  wrapper.append(iconBox, heading, paragraph);
+  if (command) {
+    const code = document.createElement("code");
+    code.textContent = command;
+    wrapper.append(code);
+  }
+  return wrapper;
+}
+
+function renderFeed() {
+  if (!state.feedData) return;
+  elements.feedContent.replaceChildren();
+  const query = state.query.trim().toLowerCase();
+  const filtered = state.videos.filter((video) => {
+    if (!query) return true;
+    return (
+      video.title.toLowerCase().includes(query) ||
+      video.channel.toLowerCase().includes(query)
+    );
+  });
+  const sorted = sortedVideos(filtered);
+
+  if (!sorted.length) {
+    if (state.videos.length === 0) {
+      const configured = state.feedData.auth?.configured;
+      const command = configured
+        ? ""
+        : "python3 -m ytmpv --cookies-from-browser 'firefox:/path/to/profile'";
+      const text = configured
+        ? `No videos came back. Sign in to YouTube in ${state.feedData.auth.label}, then refresh.`
+        : "Give ytmpv a logged-in YouTube session to load your personal feed.";
+      elements.feedContent.append(emptyState("Nothing to show yet", text, command));
+    } else {
+      elements.feedContent.append(
+        emptyState("No matches", `Nothing matched “${state.query.trim()}”.`),
+      );
+    }
+    return;
+  }
+
+  if (state.group === "channel") {
+    const groups = new Map();
+    for (const video of sorted) {
+      if (!groups.has(video.channel)) groups.set(video.channel, []);
+      groups.get(video.channel).push(video);
+    }
+    const ordered = [...groups.entries()].sort((a, b) =>
+      a[0].localeCompare(b[0], undefined, { sensitivity: "base" }),
+    );
+    let runningIndex = 0;
+    for (const [channel, videos] of ordered) {
+      const section = document.createElement("section");
+      section.className = "channel-group";
+      const heading = document.createElement("h2");
+      heading.className = "channel-heading";
+      heading.append(channelAvatar(channel));
+      const name = document.createElement("span");
+      name.textContent = channel;
+      const count = document.createElement("span");
+      count.className = "channel-count";
+      count.textContent = `${videos.length} video${videos.length === 1 ? "" : "s"}`;
+      heading.append(name, count);
+      const grid = document.createElement("div");
+      grid.className = "feed-grid";
+      for (const video of videos) {
+        grid.append(createCard(video, runningIndex));
+        runningIndex += 1;
+      }
+      section.append(heading, grid);
+      elements.feedContent.append(section);
+    }
+  } else {
+    const grid = document.createElement("div");
+    grid.className = "feed-grid";
+    sorted.forEach((video, index) => grid.append(createCard(video, index)));
+    elements.feedContent.append(grid);
+  }
+}
+
+function renderFeedMeta() {
+  if (!state.feedData) {
+    elements.feedMeta.textContent = "";
+    return;
+  }
+  const total = state.videos.length;
+  const visible = state.query ? state.videos.filter((video) => {
+    const query = state.query.trim().toLowerCase();
+    return video.title.toLowerCase().includes(query) || video.channel.toLowerCase().includes(query);
+  }).length : total;
+  const time = new Date(state.feedData.fetched_at * 1000).toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+  const count = state.query ? `${visible} of ${total}` : `${total}`;
+  elements.feedMeta.textContent = `${count} video${total === 1 ? "" : "s"} · updated ${time}${
+    state.feedData.from_cache ? " · cached" : ""
+  }`;
+}
+
+async function loadFeed(refresh = false) {
+  if (state.loading) return;
+  state.loading = true;
+  const requestId = ++state.feedRequest;
+  elements.refreshBtn.classList.add("is-spinning");
+  elements.refreshBtn.disabled = true;
+  renderSkeletons();
+  try {
+    const data = await api(
+      `/api/feed?feed=${encodeURIComponent(state.feed)}&refresh=${refresh ? "1" : "0"}`,
+    );
+    if (requestId !== state.feedRequest) return;
+    state.feedData = data;
+    state.videos = data.videos;
+    updateNotice();
+    renderFeed();
+    renderFeedMeta();
+  } catch (error) {
+    if (requestId !== state.feedRequest) return;
+    state.feedData = null;
+    state.videos = [];
+    elements.feedContent.replaceChildren(
+      emptyState("Could not load the feed", error.message),
+    );
+    elements.feedMeta.textContent = "";
+    setNotice({ title: "Feed error.", text: error.message }, "error");
+  } finally {
+    if (requestId === state.feedRequest) {
+      state.loading = false;
+      elements.refreshBtn.classList.remove("is-spinning");
+      elements.refreshBtn.disabled = false;
+    }
+  }
+}
+
+function setFeed(feed) {
+  if (state.feed === feed) return;
+  state.feed = feed;
+  state.feedData = null;
+  state.videos = [];
+  state.loading = false;
+  state.feedRequest += 1;
+  for (const tab of elements.feedTabs) {
+    const active = tab.dataset.feed === feed;
+    tab.classList.toggle("is-active", active);
+    tab.setAttribute("aria-selected", String(active));
+  }
+  updateNotice();
+  loadFeed();
+}
+
+async function streamVideo(video, button) {
+  if (!state.status?.mpv.available) {
+    showToast("mpv is not available", "error");
+    return;
+  }
+  const original = button.innerHTML;
+  button.disabled = true;
+  button.textContent = "Opening";
+  try {
+    await api("/api/stream", {
+      method: "POST",
+      body: JSON.stringify({
+        video_id: video.id,
+        title: video.title,
+        quality: state.quality,
+      }),
+    });
+    showToast(`Opening “${video.title}” in MPV`, "success");
+  } catch (error) {
+    showToast(error.message, "error");
+  } finally {
+    button.disabled = false;
+    button.innerHTML = original;
+  }
+}
+
+async function downloadVideo(video) {
+  try {
+    const job = await api("/api/download", {
+      method: "POST",
+      body: JSON.stringify({
+        video_id: video.id,
+        title: video.title,
+        channel: video.channel,
+        thumbnail: video.thumbnail,
+        quality: state.quality,
+        play: state.playAfterDownload && Boolean(state.status?.mpv.available),
+      }),
+    });
+    openDrawer();
+    showToast(
+      state.quality === "audio" ? "Audio download started" : "Download started",
+      "success",
+    );
+    await loadJobs();
+    return job;
+  } catch (error) {
+    showToast(error.message, "error");
+    return null;
+  }
+}
+
+function openDrawer() {
+  elements.jobsPanel.classList.add("is-open");
+  elements.jobsPanel.setAttribute("aria-hidden", "false");
+  elements.downloadsBtn.setAttribute("aria-expanded", "true");
+  elements.scrim.hidden = false;
+  document.body.style.overflow = "hidden";
+  loadJobs();
+}
+
+function closeDrawer() {
+  elements.jobsPanel.classList.remove("is-open");
+  elements.jobsPanel.setAttribute("aria-hidden", "true");
+  elements.downloadsBtn.setAttribute("aria-expanded", "false");
+  elements.scrim.hidden = true;
+  document.body.style.overflow = "";
+}
+
+function statusLabel(status) {
+  switch (status) {
+    case "queued":
+      return "Queued";
+    case "downloading":
+      return "Downloading";
+    case "processing":
+      return "Processing";
+    case "completed":
+      return "Done";
+    case "failed":
+      return "Failed";
+    case "cancelled":
+      return "Cancelled";
+    default:
+      return status;
+  }
+}
+
+function jobStatusClass(status) {
+  if (status === "completed") return "is-done";
+  if (status === "failed" || status === "cancelled") return "is-error";
+  if (status === "downloading" || status === "processing") return "is-active";
+  return "";
+}
+
+function createJob(job) {
+  const item = document.createElement("article");
+  item.className = "job";
+  item.dataset.job = job.id;
+
+  const top = document.createElement("div");
+  top.className = "job-top";
+
+  const image = document.createElement("img");
+  image.className = "job-thumb";
+  image.src = job.thumbnail;
+  image.alt = "";
+  image.loading = "lazy";
+  image.referrerPolicy = "no-referrer";
+  image.addEventListener("error", () => image.remove(), { once: true });
+
+  const info = document.createElement("div");
+  info.className = "job-info";
+  const title = document.createElement("div");
+  title.className = "job-title";
+  title.textContent = job.title;
+  const sub = document.createElement("div");
+  sub.className = "job-sub";
+  sub.textContent = `${job.channel || "YouTube"} · ${job.quality_label}`;
+  info.append(title, sub);
+
+  const badge = document.createElement("span");
+  badge.className = `job-status ${jobStatusClass(job.status)}`.trim();
+  badge.textContent = statusLabel(job.status);
+  top.append(image, info, badge);
+
+  item.append(top);
+
+  const active = ["downloading", "processing"].includes(job.status);
+  const queued = job.status === "queued";
+  if (active || queued || job.status === "completed") {
+    const progress = document.createElement("div");
+    progress.className = `job-progress${queued ? " is-indeterminate" : ""}`;
+    const bar = document.createElement("span");
+    bar.style.width = `${job.status === "completed" ? 100 : job.percent}%`;
+    progress.append(bar);
+    const meta = document.createElement("div");
+    meta.className = "job-meta";
+    const left = document.createElement("span");
+    if (job.status === "completed") {
+      left.textContent = job.filename;
+    } else if (job.downloaded_bytes) {
+      left.textContent = `${formatBytes(job.downloaded_bytes)}${
+        job.total_bytes ? ` / ${formatBytes(job.total_bytes)}` : ""
+      }`;
+    } else {
+      left.textContent = queued ? "Waiting to start" : "Starting";
+    }
+    const right = document.createElement("span");
+    if (job.status === "downloading") {
+      const speed = job.speed ? `${formatBytes(job.speed)}/s` : "";
+      const eta = job.eta !== null && job.eta !== undefined ? `${formatEta(job.eta)} left` : "";
+      right.textContent = [`${Math.floor(job.percent)}%`, speed, eta].filter(Boolean).join(" · ");
+    }
+    meta.append(left, right);
+    item.append(progress, meta);
+  }
+
+  if (job.error) {
+    const error = document.createElement("div");
+    error.className = "job-error";
+    error.textContent = job.error;
+    item.append(error);
+  }
+  if (job.warning) {
+    const warning = document.createElement("div");
+    warning.className = "job-warning";
+    warning.textContent = job.warning;
+    item.append(warning);
+  }
+
+  const actions = document.createElement("div");
+  actions.className = "job-actions";
+  if (job.status === "completed") {
+    const play = document.createElement("button");
+    play.type = "button";
+    play.className = "small-button";
+    play.dataset.jobAction = "play";
+    play.append(icon("play"), document.createTextNode("Play in MPV"));
+    actions.append(play);
+  }
+  if (["queued", "downloading", "processing"].includes(job.status)) {
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "small-button danger";
+    cancel.dataset.jobAction = "cancel";
+    cancel.append(icon("cancel"), document.createTextNode("Cancel"));
+    actions.append(cancel);
+  }
+  if (actions.childElementCount) item.append(actions);
+  return item;
+}
+
+function renderJobs() {
+  elements.jobsList.replaceChildren();
+  const jobs = state.jobs;
+  const active = jobs.filter((job) => ["queued", "downloading", "processing"].includes(job.status));
+  elements.jobsEmpty.classList.toggle("is-visible", jobs.length === 0);
+  elements.jobsList.hidden = jobs.length === 0;
+  elements.jobsSubtitle.textContent = active.length
+    ? `${active.length} active · ${jobs.length} total`
+    : `${jobs.length} finished`;
+  for (const job of jobs) {
+    elements.jobsList.append(createJob(job));
+  }
+  const count = active.length;
+  elements.jobCount.textContent = String(count);
+  elements.jobCount.hidden = count === 0;
+}
+
+async function loadJobs() {
+  if (state.jobsBusy) return;
+  state.jobsBusy = true;
+  try {
+    const data = await api("/api/jobs");
+    state.jobs = data.jobs;
+    renderJobs();
+  } catch {
+    return;
+  } finally {
+    state.jobsBusy = false;
+  }
+}
+
+async function handleJobAction(jobId, action) {
+  try {
+    if (action === "play") {
+      await api(`/api/jobs/${jobId}/play`, {
+        method: "POST",
+        body: "{}",
+      });
+      showToast("Opening in MPV", "success");
+    } else if (action === "cancel") {
+      await api(`/api/jobs/${jobId}/cancel`, {
+        method: "POST",
+        body: "{}",
+      });
+      showToast("Download cancelled");
+    }
+    await loadJobs();
+  } catch (error) {
+    showToast(error.message, "error");
+  }
+}
+
+function initializeControls() {
+  elements.sortSelect.value = state.sort;
+  elements.groupSelect.value = state.group;
+  elements.qualitySelect.value = state.quality;
+  elements.playAfterDownload.checked = state.playAfterDownload;
+
+  elements.feedTabs.forEach((tab) => {
+    tab.addEventListener("click", () => setFeed(tab.dataset.feed));
+  });
+
+  elements.refreshBtn.addEventListener("click", () => loadFeed(true));
+
+  elements.searchInput.addEventListener("input", () => {
+    state.query = elements.searchInput.value;
+    renderFeed();
+    renderFeedMeta();
+  });
+
+  elements.sortSelect.addEventListener("change", () => {
+    state.sort = elements.sortSelect.value;
+    store(STORAGE.sort, state.sort);
+    renderFeed();
+  });
+
+  elements.groupSelect.addEventListener("change", () => {
+    state.group = elements.groupSelect.value;
+    store(STORAGE.group, state.group);
+    renderFeed();
+  });
+
+  elements.qualitySelect.addEventListener("change", () => {
+    state.quality = elements.qualitySelect.value;
+    store(STORAGE.quality, state.quality);
+  });
+
+  elements.playAfterDownload.addEventListener("change", () => {
+    state.playAfterDownload = elements.playAfterDownload.checked;
+    store(STORAGE.play, state.playAfterDownload ? "1" : "0");
+  });
+
+  elements.feedContent.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-action]");
+    if (!button) return;
+    const card = button.closest(".card");
+    if (!card) return;
+    const video = state.videos.find((item) => item.id === card.dataset.id);
+    if (!video) return;
+    if (button.dataset.action === "play") {
+      streamVideo(video, button);
+    } else if (button.dataset.action === "download") {
+      downloadVideo(video);
+    }
+  });
+
+  elements.downloadsBtn.addEventListener("click", () => {
+    if (elements.jobsPanel.classList.contains("is-open")) closeDrawer();
+    else openDrawer();
+  });
+  elements.closeJobsBtn.addEventListener("click", closeDrawer);
+  elements.scrim.addEventListener("click", closeDrawer);
+
+  elements.jobsList.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-job-action]");
+    if (!button) return;
+    const job = button.closest(".job");
+    if (!job) return;
+    handleJobAction(job.dataset.job, button.dataset.jobAction);
+  });
+
+  elements.openFolderBtn.addEventListener("click", async () => {
+    try {
+      await api("/api/downloads/open", { method: "POST", body: "{}" });
+    } catch (error) {
+      showToast(error.message, "error");
+    }
+  });
+
+  elements.clearJobsBtn.addEventListener("click", async () => {
+    try {
+      await api("/api/downloads/clear", { method: "POST", body: "{}" });
+      await loadJobs();
+    } catch (error) {
+      showToast(error.message, "error");
+    }
+  });
+
+  document.addEventListener("keydown", (event) => {
+    const target = event.target;
+    const typing =
+      target instanceof HTMLInputElement ||
+      target instanceof HTMLTextAreaElement ||
+      target instanceof HTMLSelectElement ||
+      target?.isContentEditable;
+    if (event.key === "Escape") {
+      if (elements.jobsPanel.classList.contains("is-open")) {
+        closeDrawer();
+        return;
+      }
+      if (state.query) {
+        state.query = "";
+        elements.searchInput.value = "";
+        renderFeed();
+        renderFeedMeta();
+      }
+      return;
+    }
+    if (typing || event.metaKey || event.ctrlKey || event.altKey) return;
+    if (event.key === "/") {
+      event.preventDefault();
+      elements.searchInput.focus();
+    } else if (event.key.toLowerCase() === "r") {
+      event.preventDefault();
+      loadFeed(true);
+    } else if (event.key.toLowerCase() === "g") {
+      event.preventDefault();
+      const next = state.group === "channel" ? "none" : "channel";
+      state.group = next;
+      elements.groupSelect.value = next;
+      store(STORAGE.group, next);
+      renderFeed();
+    }
+  });
+
+  window.setInterval(() => {
+    if (!document.hidden) loadJobs();
+  }, 1600);
+}
+
+initializeControls();
+renderSkeletons();
+loadStatus();
+loadFeed();
+loadJobs();
