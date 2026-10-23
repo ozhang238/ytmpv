@@ -64,11 +64,32 @@ class Mpv:
             )
         except OSError as exc:
             raise MpvError(f"Could not launch mpv: {exc}") from exc
+        self._track(process)
+        self._reap_async(process)
+
+    def _track(self, *processes: subprocess.Popen) -> None:
         with self._lock:
             self._processes = [
                 previous for previous in self._processes if previous.poll() is None
             ]
-            self._processes.append(process)
+            self._processes.extend(processes)
+
+    def _reap_async(self, process: subprocess.Popen) -> None:
+        threading.Thread(
+            target=self._reap,
+            args=(process,),
+            daemon=True,
+            name="ytmpv-mpv-reaper",
+        ).start()
+
+    @staticmethod
+    def _reap(process: subprocess.Popen) -> None:
+        try:
+            returncode = process.wait()
+        except OSError:
+            return
+        if returncode not in (0, None):
+            logger.debug("mpv exited with %s", returncode)
 
     def play_stream(self, source_command: list[str], title: str = "") -> None:
         self.check()
@@ -105,15 +126,15 @@ class Mpv:
             )
         except OSError as exc:
             source.terminate()
-            source.wait(timeout=5)
+            try:
+                source.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                source.kill()
             raise MpvError(f"Could not launch mpv: {exc}") from exc
         source.stdout.close()
 
-        with self._lock:
-            self._processes = [
-                previous for previous in self._processes if previous.poll() is None
-            ]
-            self._processes.extend([source, player])
+        self._track(source, player)
+        self._reap_async(player)
 
         threading.Thread(
             target=self._drain_source,
@@ -135,8 +156,8 @@ class Mpv:
         except OSError:
             pass
         try:
-            returncode = process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            returncode = process.poll()
+            returncode = process.wait()
+        except OSError:
+            return
         if returncode not in (0, None):
             logger.debug("yt-dlp stream ended with %s: %s", returncode, " | ".join(tail))

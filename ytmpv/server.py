@@ -225,7 +225,7 @@ def create_handler(state: AppState):
                 if STATIC_DIR.resolve() not in candidate.parents or not candidate.is_file():
                     self._send_error_json("Not found", HTTPStatus.NOT_FOUND)
                     return
-                self._send_file(candidate, cache=True)
+                self._send_file(candidate)
                 return
             self._send_error_json("Not found", HTTPStatus.NOT_FOUND)
 
