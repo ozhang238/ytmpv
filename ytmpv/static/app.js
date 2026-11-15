@@ -7,6 +7,8 @@ const ICONS = {
   cancel: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>',
   folder: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h6l2 2h10v10H3V7Z"/></svg>',
   search: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>',
+  comments: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a8 8 0 0 1-8 8H8l-4 3v-6.2A8 8 0 1 1 21 12Z"/></svg>',
+  browser: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m10 9 5 3-5 3V9Z"/></svg>',
 };
 
 const STORAGE = {
@@ -40,12 +42,19 @@ const state = {
   jobs: [],
   query: "",
   searchQuery: "",
+  channelId: "",
+  channelName: "",
+  channelOptions: [],
   sort: stored(STORAGE.sort, "feed"),
   group: stored(STORAGE.group, "none"),
   quality: stored(STORAGE.quality, "best"),
   playAfterDownload: stored(STORAGE.play, "1") === "1",
   loading: false,
+  loadingMore: false,
   feedRequest: 0,
+  nextOffset: 0,
+  hasMore: false,
+  pageSize: 50,
   jobsBusy: false,
 };
 
@@ -60,10 +69,14 @@ const elements = {
   searchBtn: $("#searchBtn"),
   sortSelect: $("#sortSelect"),
   groupSelect: $("#groupSelect"),
+  channelSelect: $("#channelSelect"),
   qualitySelect: $("#qualitySelect"),
   playAfterDownload: $("#playAfterDownload"),
   feedMeta: $("#feedMeta"),
   feedContent: $("#feedContent"),
+  feedMore: $("#feedMore"),
+  loadMoreBtn: $("#loadMoreBtn"),
+  loadMoreLabel: $("#loadMoreLabel"),
   jobsPanel: $("#jobsPanel"),
   jobsList: $("#jobsList"),
   jobsEmpty: $("#jobsEmpty"),
@@ -74,7 +87,13 @@ const elements = {
   clearJobsBtn: $("#clearJobsBtn"),
   scrim: $("#scrim"),
   toasts: $("#toasts"),
+  browserPlayer: $("#browserPlayer"),
+  browserPlayerTitle: $("#browserPlayerTitle"),
+  browserFrame: $("#browserFrame"),
+  closePlayerBtn: $("#closePlayerBtn"),
 };
+
+let browserTrigger = null;
 
 async function api(path, options = {}) {
   const config = { ...options };
@@ -265,6 +284,15 @@ function sortedVideos(videos) {
         return a.duration - b.duration;
       });
       break;
+    case "last-added":
+      sorted.sort((a, b) => {
+        if (state.feed === "watch_later") return a.feed_index - b.feed_index;
+        if (a.timestamp && b.timestamp) return b.timestamp - a.timestamp;
+        if (a.timestamp) return -1;
+        if (b.timestamp) return 1;
+        return a.feed_index - b.feed_index;
+      });
+      break;
     default:
       sorted.sort((a, b) => a.feed_index - b.feed_index);
       break;
@@ -326,9 +354,13 @@ function createCard(video, index) {
 
   const actions = document.createElement("div");
   actions.className = "thumb-actions";
+  const browserButton = createButton("Browser", "browser", "browser");
+  browserButton.title = "Watch in browser";
   actions.append(
     createButton("Watch", "play", "play", true),
+    browserButton,
     createButton("Download", "download", "download"),
+    createButton("Comments", "comments", "comments"),
   );
 
   thumb.append(image, shade, hit);
@@ -389,27 +421,76 @@ function emptyState(title, text, command = "", iconName = "play") {
   return wrapper;
 }
 
+function matchesFilter(video) {
+  const query = state.query.trim().toLowerCase();
+  if (!query) return true;
+  return (
+    video.title.toLowerCase().includes(query) ||
+    video.channel.toLowerCase().includes(query)
+  );
+}
+
+function collectChannelOptions(videos) {
+  const options = new Map();
+  for (const video of videos) {
+    if (video.channel_id && video.channel) options.set(video.channel_id, video.channel);
+  }
+  return [...options.entries()]
+    .map(([id, name]) => ({ id, name }))
+    .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
+}
+
+function mergeChannelOptions(options) {
+  const merged = new Map(state.channelOptions.map((option) => [option.id, option.name]));
+  for (const option of options) merged.set(option.id, option.name);
+  state.channelOptions = [...merged.entries()]
+    .map(([id, name]) => ({ id, name }))
+    .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
+}
+
+function renderChannelSelect() {
+  elements.channelSelect.replaceChildren();
+  const all = document.createElement("option");
+  all.value = "";
+  all.textContent = "All channels";
+  elements.channelSelect.append(all);
+  for (const channel of state.channelOptions) {
+    const option = document.createElement("option");
+    option.value = channel.id;
+    option.textContent = channel.name;
+    elements.channelSelect.append(option);
+  }
+  elements.channelSelect.value = state.channelId;
+  elements.channelSelect.disabled =
+    state.channelOptions.length === 0 && !state.channelId;
+}
+
+function resetChannelOptions() {
+  state.channelOptions = [];
+  renderChannelSelect();
+}
+
 function renderFeed() {
   if (!state.feedData) return;
   elements.feedContent.replaceChildren();
-  const query = state.query.trim().toLowerCase();
-  const filtered = state.videos.filter((video) => {
-    if (!query) return true;
-    return (
-      video.title.toLowerCase().includes(query) ||
-      video.channel.toLowerCase().includes(query)
-    );
-  });
+  const filtered = state.videos.filter(matchesFilter);
   const sorted = sortedVideos(filtered);
 
   if (!sorted.length) {
-    if (state.videos.length === 0 && state.feedData.feed === "search") {
+    if (state.videos.length === 0 && state.feed === "search") {
       elements.feedContent.append(
         emptyState(
           "No results",
           `Nothing on YouTube matched “${state.feedData.query}”.`,
           "",
           "search",
+        ),
+      );
+    } else if (state.videos.length === 0 && state.channelId) {
+      elements.feedContent.append(
+        emptyState(
+          "No videos",
+          `Nothing came back from “${state.channelName || "this channel"}”.`,
         ),
       );
     } else if (state.videos.length === 0) {
@@ -422,8 +503,11 @@ function renderFeed() {
         : "Give ytmpv a logged-in YouTube session to load your personal feed.";
       elements.feedContent.append(emptyState("Nothing to show yet", text, command));
     } else {
+      const details = [];
+      if (state.channelId) details.push(`from “${state.channelName || "this channel"}”`);
+      if (state.query.trim()) details.push(`matching “${state.query.trim()}”`);
       elements.feedContent.append(
-        emptyState("No matches", `Nothing matched “${state.query.trim()}”.`),
+        emptyState("No matches", `Nothing ${details.join(" and ")}.`),
       );
     }
     return;
@@ -474,24 +558,39 @@ function renderFeedMeta() {
     return;
   }
   const total = state.videos.length;
-  const visible = state.query ? state.videos.filter((video) => {
-    const query = state.query.trim().toLowerCase();
-    return video.title.toLowerCase().includes(query) || video.channel.toLowerCase().includes(query);
-  }).length : total;
+  const query = state.query.trim();
+  const visible = query ? state.videos.filter(matchesFilter).length : total;
   const time = new Date(state.feedData.fetched_at * 1000).toLocaleTimeString([], {
     hour: "2-digit",
     minute: "2-digit",
   });
-  const count = state.query ? `${visible} of ${total}` : `${total}`;
-  if (state.feedData.feed === "search") {
+  const plus = state.hasMore ? "+" : "";
+  const count = query ? `${visible} of ${total}${plus}` : `${total}${plus}`;
+  const source = state.channelId
+    ? ` from “${state.channelName || "channel"}”`
+    : "";
+  const cached = state.feedData.from_cache ? " · cached" : "";
+  if (state.feed === "search") {
     elements.feedMeta.textContent = `${count} result${total === 1 ? "" : "s"} for “${
       state.feedData.query
-    }” · updated ${time}${state.feedData.from_cache ? " · cached" : ""}`;
+    }” · updated ${time}${cached}`;
     return;
   }
-  elements.feedMeta.textContent = `${count} video${total === 1 ? "" : "s"} · updated ${time}${
-    state.feedData.from_cache ? " · cached" : ""
-  }`;
+  const newest =
+    state.feed === "watch_later" && ["feed", "last-added"].includes(state.sort)
+      ? " · newest first"
+      : "";
+  elements.feedMeta.textContent = `${count} video${total === 1 ? "" : "s"}${source} · updated ${time}${cached}${newest}`;
+}
+
+function renderLoadMore() {
+  if (!elements.feedMore) return;
+  const visible = Boolean(state.feedData && state.hasMore);
+  elements.feedMore.hidden = !visible;
+  if (!visible) return;
+  elements.loadMoreLabel.textContent = `${state.videos.length} loaded`;
+  elements.loadMoreBtn.disabled = state.loadingMore;
+  elements.loadMoreBtn.textContent = state.loadingMore ? "Loading…" : "Load more";
 }
 
 function updateSearchUi() {
@@ -514,44 +613,83 @@ function renderSearchPrompt(focus = false) {
   if (focus) elements.searchInput.focus();
 }
 
-async function loadFeed(refresh = false) {
+async function loadFeed(refresh = false, append = false) {
   if (state.feed === "search" && !state.searchQuery) {
     renderSearchPrompt(true);
     return;
   }
-  if (state.loading) return;
-  state.loading = true;
+  if (state.loading || state.loadingMore) return;
   const requestId = ++state.feedRequest;
-  elements.refreshBtn.classList.add("is-spinning");
-  elements.refreshBtn.disabled = true;
-  renderSkeletons();
+  const offset = append ? state.nextOffset : 0;
+  if (append) {
+    state.loadingMore = true;
+    renderLoadMore();
+  } else {
+    state.loading = true;
+    elements.refreshBtn.classList.add("is-spinning");
+    elements.refreshBtn.disabled = true;
+    renderSkeletons();
+  }
   try {
     const params = new URLSearchParams({
       feed: state.feed,
       refresh: refresh ? "1" : "0",
+      limit: String(state.pageSize || 50),
     });
     if (state.feed === "search") params.set("q", state.searchQuery);
+    if (state.channelId) params.set("channel_id", state.channelId);
+    if (offset) params.set("offset", String(offset));
     const data = await api(`/api/feed?${params.toString()}`);
     if (requestId !== state.feedRequest) return;
-    state.feedData = data;
-    state.videos = data.videos;
+
+    if (append) {
+      const known = new Set(state.videos.map((video) => video.id));
+      const added = data.videos.filter((video) => !known.has(video.id));
+      state.videos = state.videos.concat(added);
+    } else {
+      state.videos = data.videos;
+    }
+    state.pageSize = Number(data.limit) || state.pageSize || 50;
+    state.nextOffset = Number.isFinite(data.next_offset)
+      ? data.next_offset
+      : offset + state.pageSize;
+    state.hasMore = Boolean(data.has_more);
+    state.feedData = append ? { ...state.feedData, ...data, videos: state.videos } : data;
+
+    if (state.channelId) {
+      mergeChannelOptions(collectChannelOptions(state.videos));
+      const current = state.videos.find((video) => video.channel_id === state.channelId);
+      if (current?.channel) state.channelName = current.channel;
+    } else {
+      state.channelOptions = collectChannelOptions(state.videos);
+    }
+    renderChannelSelect();
     updateNotice();
     renderFeed();
     renderFeedMeta();
   } catch (error) {
     if (requestId !== state.feedRequest) return;
-    state.feedData = null;
-    state.videos = [];
-    elements.feedContent.replaceChildren(
-      emptyState("Could not load the feed", error.message),
-    );
-    elements.feedMeta.textContent = "";
-    setNotice({ title: "Feed error.", text: error.message }, "error");
+    if (append) {
+      showToast(error.message, "error");
+    } else {
+      state.feedData = null;
+      state.videos = [];
+      state.nextOffset = 0;
+      state.hasMore = false;
+      if (!state.channelId) resetChannelOptions();
+      elements.feedContent.replaceChildren(
+        emptyState("Could not load the feed", error.message),
+      );
+      elements.feedMeta.textContent = "";
+      setNotice({ title: "Feed error.", text: error.message }, "error");
+    }
   } finally {
     if (requestId === state.feedRequest) {
       state.loading = false;
+      state.loadingMore = false;
       elements.refreshBtn.classList.remove("is-spinning");
       elements.refreshBtn.disabled = false;
+      renderLoadMore();
     }
   }
 }
@@ -572,8 +710,15 @@ function setFeed(feed) {
   state.feed = feed;
   state.feedData = null;
   state.videos = [];
+  state.channelId = "";
+  state.channelName = "";
+  state.nextOffset = 0;
+  state.hasMore = false;
   state.loading = false;
+  state.loadingMore = false;
   state.feedRequest += 1;
+  resetChannelOptions();
+  renderLoadMore();
   selectFeedTab(feed);
   updateSearchUi();
   updateNotice();
@@ -595,14 +740,51 @@ function runSearch() {
   state.query = "";
   state.feedData = null;
   state.videos = [];
+  state.channelId = "";
+  state.channelName = "";
+  state.nextOffset = 0;
+  state.hasMore = false;
   state.loading = false;
+  state.loadingMore = false;
   state.feedRequest += 1;
+  resetChannelOptions();
+  renderLoadMore();
   elements.searchInput.value = "";
   if (state.feed !== "search") state.feed = "search";
   selectFeedTab("search");
   updateSearchUi();
   updateNotice();
   loadFeed();
+}
+
+function openComments(video) {
+  const url = new URL("/comments", window.location.origin);
+  url.searchParams.set("video_id", video.id);
+  window.open(url.toString(), "_blank", "noopener,noreferrer");
+}
+
+function openBrowserPlayer(video, trigger) {
+  if (!video) return;
+  browserTrigger = trigger || null;
+  const embed = new URL(
+    `https://www.youtube.com/embed/${encodeURIComponent(video.id)}`,
+  );
+  embed.searchParams.set("autoplay", "1");
+  embed.searchParams.set("rel", "0");
+  elements.browserPlayerTitle.textContent = video.title;
+  elements.browserFrame.src = embed.toString();
+  elements.browserPlayer.hidden = false;
+  document.body.style.overflow = "hidden";
+  elements.closePlayerBtn.focus();
+}
+
+function closeBrowserPlayer() {
+  if (elements.browserPlayer.hidden) return;
+  elements.browserPlayer.hidden = true;
+  elements.browserFrame.removeAttribute("src");
+  document.body.style.overflow = "";
+  if (browserTrigger) browserTrigger.focus();
+  browserTrigger = null;
 }
 
 async function streamVideo(video, button) {
@@ -888,6 +1070,28 @@ function initializeControls() {
     renderFeed();
   });
 
+  elements.loadMoreBtn.addEventListener("click", () => loadFeed(false, true));
+
+  elements.channelSelect.addEventListener("change", () => {
+    const selected = elements.channelSelect.selectedOptions[0];
+    state.channelId = elements.channelSelect.value;
+    state.channelName = state.channelId ? selected?.textContent || "" : "";
+    state.feedData = null;
+    state.videos = [];
+    state.nextOffset = 0;
+    state.hasMore = false;
+    state.loading = false;
+    state.loadingMore = false;
+    state.feedRequest += 1;
+    if (state.feed === "search") {
+      state.feed = "subscriptions";
+      selectFeedTab("subscriptions");
+      updateSearchUi();
+    }
+    renderLoadMore();
+    loadFeed();
+  });
+
   elements.qualitySelect.addEventListener("change", () => {
     state.quality = elements.qualitySelect.value;
     store(STORAGE.quality, state.quality);
@@ -908,9 +1112,18 @@ function initializeControls() {
     if (!video) return;
     if (button.dataset.action === "play") {
       streamVideo(video, button);
+    } else if (button.dataset.action === "browser") {
+      openBrowserPlayer(video, button);
     } else if (button.dataset.action === "download") {
       downloadVideo(video);
+    } else if (button.dataset.action === "comments") {
+      openComments(video);
     }
+  });
+
+  elements.closePlayerBtn.addEventListener("click", closeBrowserPlayer);
+  elements.browserPlayer.addEventListener("click", (event) => {
+    if (event.target === elements.browserPlayer) closeBrowserPlayer();
   });
 
   elements.downloadsBtn.addEventListener("click", () => {
@@ -953,6 +1166,10 @@ function initializeControls() {
       target instanceof HTMLSelectElement ||
       target?.isContentEditable;
     if (event.key === "Escape") {
+      if (!elements.browserPlayer.hidden) {
+        closeBrowserPlayer();
+        return;
+      }
       if (elements.jobsPanel.classList.contains("is-open")) {
         closeDrawer();
         return;

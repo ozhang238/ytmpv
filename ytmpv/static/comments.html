@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Comments · ytmpv</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/style.css?v=20261114-5">
+  <link rel="stylesheet" href="/static/comments.css?v=20261114-5">
+  <script src="/static/comments.js?v=20261114-5" defer></script>
+</head>
+<body class="comments-body">
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/" aria-label="ytmpv home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5L8 5.5Z"/></svg>
+        </span>
+        <span class="brand-name">ytmpv</span>
+      </a>
+      <div class="topbar-actions">
+        <a class="comments-back" href="/">Back to feeds</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="comments-main">
+    <section class="comments-video" id="videoHeader" hidden>
+      <img class="comments-thumb" id="videoThumb" alt="" loading="eager" referrerpolicy="no-referrer">
+      <div class="comments-video-info">
+        <p class="comments-eyebrow" id="videoChannel"></p>
+        <h1 id="videoTitle"></h1>
+        <div class="comments-video-meta">
+          <span id="videoMeta"></span>
+        </div>
+        <div class="comments-video-actions">
+          <button class="comments-action primary" id="watchBtn" type="button">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l10.5-6.5L8 5.5Z" fill="currentColor" stroke="none"/></svg>
+            <span>Watch</span>
+          </button>
+          <button class="comments-action" id="browserBtn" type="button">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m10 9 5 3-5 3V9Z"/></svg>
+            <span>Browser</span>
+          </button>
+          <button class="comments-action" id="downloadBtn" type="button">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0 4-4m-4 4-4-4M5 21h14"/></svg>
+            <span>Download</span>
+          </button>
+          <label class="select-wrap comments-quality">
+            <span>Quality</span>
+            <select id="qualitySelect">
+              <option value="best">Best available</option>
+              <option value="2160">2160p</option>
+              <option value="1440">1440p</option>
+              <option value="1080">1080p</option>
+              <option value="720">720p</option>
+              <option value="480">480p</option>
+              <option value="360">360p</option>
+              <option value="audio">Audio · MP3</option>
+            </select>
+          </label>
+        </div>
+      </div>
+    </section>
+
+    <section class="comments-panel" aria-labelledby="commentsTitle">
+      <header class="comments-head">
+        <h2 id="commentsTitle">Comments</h2>
+        <span id="commentsMeta">Loading…</span>
+      </header>
+      <div class="notice comments-notice" id="commentsNotice" hidden></div>
+      <div id="commentsContent" aria-live="polite">
+        <div class="comments-loading">
+          <div class="comment-skeleton"><span></span><span></span><span></span></div>
+          <div class="comment-skeleton"><span></span><span></span><span></span></div>
+          <div class="comment-skeleton"><span></span><span></span><span></span></div>
+        </div>
+      </div>
+
+      <div class="comments-more" id="commentsMore" hidden>
+        <button class="load-more-button" id="commentsMoreBtn" type="button">Load more comments</button>
+        <span id="commentsMoreLabel"></span>
+      </div>
+    </section>
+  </main>
+
+  <div class="browser-player" id="browserPlayer" hidden>
+    <div class="browser-player-panel" role="dialog" aria-modal="true" aria-labelledby="browserPlayerTitle">
+      <header class="browser-player-head">
+        <h2 id="browserPlayerTitle">Watch in browser</h2>
+        <button class="icon-button" id="closePlayerBtn" type="button" title="Close player" aria-label="Close player">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+        </button>
+      </header>
+      <div class="browser-player-frame">
+        <iframe id="browserFrame" title="YouTube video player" src="about:blank" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowfullscreen referrerpolicy="strict-origin-when-cross-origin"></iframe>
+      </div>
+    </div>
+  </div>
+
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+</body>
+</html>

@@ -1,16 +1,19 @@
 # ytmpv
 
-A small local web app for browsing your personalized YouTube home and subscription feeds, then streaming or downloading videos with `yt-dlp` and watching them in `mpv`.
+A small local web app for browsing your personalized YouTube home, subscription, Watch Later, and Favorites feeds, then streaming or downloading videos with `yt-dlp` and watching them in `mpv`.
 
-The interface is a thumbnail grid with titles, channels, durations, feed sorting, channel grouping, filtering, download progress, and one-click MPV playback. Everything runs locally; there is no account setup, cloud service, or Python package dependency.
+The interface is a thumbnail grid with titles, channels, durations, feed sorting, channel grouping, filtering, comment pages, download progress, and one-click MPV playback. Everything runs locally; there is no account setup, cloud service, or Python package dependency.
 
 ## Features
 
-- Personalized YouTube **Home** and **Subscriptions** feeds, using your existing browser login.
+- Personalized YouTube **Home**, **Subscriptions**, **Watch Later**, and **Favorites** feeds, using your existing browser login.
 - Automatic cookie discovery for Firefox, Zen, LibreWolf, Waterfox, Chromium, Chrome, Brave, Edge, and Vivaldi profiles.
 - Thumbnail cards with title, channel, duration, and live indicators.
-- Sort by feed order, title, channel, or duration.
-- Group by channel and filter by title or channel.
+- Sort by feed order, last added, title, channel, or duration.
+- Group by channel and filter by title or channel name.
+- Pick a subscription from the channel picker to load that channel's recent uploads instead of only filtering the current feed.
+- Load more results beyond the first page for feeds, channel uploads, and searches.
+- Watch any feed video in MPV or the embedded browser player, download it, or open its comments page with nested, collapsible reply threads fetched locally through `yt-dlp`.
 - Choose download quality from best available down to 360p, or extract MP3 audio.
 - Live download progress with speed, ETA, cancellation, and recent-download playback.
 - Play directly in MPV at the selected resolution, streamed through yt-dlp without waiting for the full download.
@@ -97,14 +100,23 @@ Environment equivalents: `YTMPV_HOST`, `YTMPV_PORT`, `YTMPV_DOWNLOAD_DIR`, `YTMP
 
 - The home feed comes from YouTube's recommended feed endpoint through `yt-dlp`.
 - The subscriptions feed comes from YouTube's subscription feed endpoint through `yt-dlp`.
+- The Watch Later feed comes from your `list=WL` playlist through `yt-dlp`, so it needs a signed-in session. Playlist order is last added first.
+- The Favorites feed comes from your Liked videos playlist (`list=LL`) through `yt-dlp`, so it also needs a signed-in session.
+- Channel uploads come from `youtube.com/channel/<id>/videos` through `yt-dlp`, using the same flat extraction as feeds.
+- Comments pages fetch up to 300 comments (top comments plus nested replies) through `yt-dlp`, with **Load more comments** expanding the request to 600 and then 1000 comments.
 - yt-dlp reads cookies from your browser for personalization and video access.
 - Playback runs yt-dlp as a detached process, pipes its merged output into a detached MPV process, and reports launch failures immediately.
 - Downloads run in background workers, two at a time, with progress parsed from yt-dlp's JSON progress output. MPV starts on the finished file when requested.
-- Feed results are cached for five minutes; the refresh button forces a new request.
+- Feed results are cached for five minutes per feed/page; the refresh button forces a new request.
+- Pagination uses `offset` and `--playlist-start`, so each Load more click fetches the next page instead of re-fetching from the beginning.
 
 ## Notes and limitations
 
-- The grid shows the first page of each feed, not infinite scroll.
+- The grid loads one page at a time with a Load more button rather than infinite scroll.
+- The channel picker lists channels present in the currently loaded feed. Subscriptions without a video in that feed won't appear until you load more or they upload.
+- Watch Later entries do not expose per-video added timestamps, so last-added ordering relies on the playlist order from YouTube.
+- Comments are loaded on demand and can take several seconds for popular videos. Reply threads are collapsed until expanded, and the page is capped at 1000 comments.
+- The browser player uses YouTube's embedded player, so playback depends on the video allowing embedding.
 - Feed metadata from yt-dlp's flat extraction does not include view counts or exact publish dates, so those sorts are not offered.
 - Personalized feeds depend on yt-dlp being able to read a signed-in browser session. Some Chromium setups require an explicit keyring suffix.
 - YouTube changes frequently; keep `yt-dlp` up to date if feeds or downloads break.

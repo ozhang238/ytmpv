@@ -17,7 +17,15 @@ from . import __version__
 from .auth import AuthSource
 from .downloads import DownloadManager
 from .mpv import Mpv, MpvError
-from .ytdlp import QUALITY_LABELS, FeedResult, Ytdlp, YtdlpError
+from .ytdlp import (
+    QUALITY_LABELS,
+    CommentResult,
+    FeedResult,
+    Ytdlp,
+    YtdlpError,
+    validate_channel_id,
+    validate_video_id,
+)
 
 STATIC_DIR = Path(__file__).parent / "static"
 JOB_PATH_RE = re.compile(r"^/api/jobs/([a-f0-9]+)/(cancel|play)$")
@@ -43,8 +51,21 @@ class FeedService:
         self.lock = threading.Lock()
         self.fetch_locks: dict[str, threading.Lock] = {}
 
-    def _cache_key(self, feed: str, query: str) -> str:
-        return f"search:{query.casefold()}" if feed == "search" else feed
+    def _cache_key(
+        self,
+        feed: str,
+        query: str,
+        channel_id: str,
+        limit: int,
+        offset: int,
+    ) -> str:
+        if channel_id:
+            key = f"channel:{channel_id}"
+        elif feed == "search":
+            key = f"search:{query.casefold()}"
+        else:
+            key = feed
+        return f"{key}:{limit}:{offset}"
 
     def get(
         self,
@@ -52,8 +73,10 @@ class FeedService:
         limit: int,
         force: bool = False,
         query: str = "",
+        channel_id: str = "",
+        offset: int = 0,
     ) -> FeedResult:
-        key = self._cache_key(feed, query)
+        key = self._cache_key(feed, query, channel_id, limit, offset)
         now = time.time()
         with self.lock:
             cached = self.cache.get(key)
@@ -69,15 +92,62 @@ class FeedService:
                 return dataclasses.replace(cached, from_cache=True)
 
             try:
-                if feed == "search":
-                    result = self.ytdlp.search(query, limit)
+                if channel_id:
+                    result = self.ytdlp.fetch_channel(channel_id, limit, offset)
+                elif feed == "search":
+                    result = self.ytdlp.search(query, limit, offset)
                 else:
-                    result = self.ytdlp.fetch_feed(feed, limit)
+                    result = self.ytdlp.fetch_feed(feed, limit, offset)
             except YtdlpError as exc:
                 if cached:
                     stale = dataclasses.replace(
                         cached,
                         warning=f"Could not refresh the feed: {exc}",
+                        from_cache=True,
+                    )
+                    return stale
+                raise
+            with self.lock:
+                self.cache[key] = result
+            return result
+
+
+class CommentService:
+    def __init__(self, ytdlp: Ytdlp, ttl: int = 300) -> None:
+        self.ytdlp = ytdlp
+        self.ttl = ttl
+        self.cache: dict[str, CommentResult] = {}
+        self.lock = threading.Lock()
+        self.fetch_locks: dict[str, threading.Lock] = {}
+
+    def get(
+        self,
+        video_id: str,
+        limit: int,
+        force: bool = False,
+    ) -> CommentResult:
+        key = f"{video_id}:{limit}"
+        now = time.time()
+        with self.lock:
+            cached = self.cache.get(key)
+            fetch_lock = self.fetch_locks.setdefault(key, threading.Lock())
+        if cached and not force and now - cached.fetched_at < self.ttl:
+            return dataclasses.replace(cached, from_cache=True)
+
+        with fetch_lock:
+            with self.lock:
+                cached = self.cache.get(key)
+            now = time.time()
+            if cached and not force and now - cached.fetched_at < self.ttl:
+                return dataclasses.replace(cached, from_cache=True)
+
+            try:
+                result = self.ytdlp.fetch_comments(video_id, limit)
+            except YtdlpError as exc:
+                if cached:
+                    stale = dataclasses.replace(
+                        cached,
+                        warning=f"Could not refresh comments: {exc}",
                         from_cache=True,
                     )
                     return stale
@@ -95,6 +165,7 @@ class AppState:
         self.ytdlp = Ytdlp(config.ytdlp_bin, auth)
         self.mpv = Mpv(config.mpv_bin)
         self.feeds = FeedService(self.ytdlp, config.feed_ttl)
+        self.comments = CommentService(self.ytdlp, config.feed_ttl)
         self.downloads = DownloadManager(
             self.ytdlp,
             self.mpv,
@@ -130,6 +201,7 @@ class AppState:
             "active_downloads": self.downloads.active_count(),
             "qualities": [{"value": key, "label": label} for key, label in QUALITY_LABELS.items()],
             "feed_ttl": self.config.feed_ttl,
+            "feed_limit": self.config.feed_limit,
         }
 
 
@@ -154,6 +226,7 @@ def create_handler(state: AppState):
                 "default-src 'self'; "
                 "img-src 'self' https://i.ytimg.com https://img.youtube.com data:; "
                 "script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; "
+                "frame-src https://www.youtube.com https://www.youtube-nocookie.com; "
                 "base-uri 'none'; frame-ancestors 'none'",
             )
 
@@ -204,6 +277,9 @@ def create_handler(state: AppState):
             if path == "/api/feed":
                 self._handle_feed(query)
                 return
+            if path == "/api/comments":
+                self._handle_comments(query)
+                return
             if path == "/api/jobs":
                 self._send_json(
                     {
@@ -215,6 +291,9 @@ def create_handler(state: AppState):
                 return
             if path == "/":
                 self._send_file(STATIC_DIR / "index.html")
+                return
+            if path == "/comments":
+                self._send_file(STATIC_DIR / "comments.html")
                 return
             if path == "/favicon.svg":
                 self._send_file(STATIC_DIR / "favicon.svg", cache=True)
@@ -231,30 +310,69 @@ def create_handler(state: AppState):
 
         def _handle_feed(self, query: dict[str, list[str]]) -> None:
             feed = (query.get("feed") or ["home"])[0]
-            if feed not in {"home", "subscriptions", "search"}:
+            if feed not in {"home", "subscriptions", "watch_later", "favorites", "search"}:
                 self._send_error_json("Unknown feed", HTTPStatus.BAD_REQUEST)
                 return
             search_query = " ".join((query.get("q") or [""])[0].split())
+            channel_id = (query.get("channel_id") or [""])[0].strip()
             if feed == "search" and not search_query:
                 self._send_error_json("Search query is required", HTTPStatus.BAD_REQUEST)
                 return
             if len(search_query) > 200:
                 self._send_error_json("Search query is too long", HTTPStatus.BAD_REQUEST)
                 return
+            if channel_id:
+                try:
+                    validate_channel_id(channel_id)
+                except ValueError as exc:
+                    self._send_error_json(str(exc), HTTPStatus.BAD_REQUEST)
+                    return
             try:
                 limit = int((query.get("limit") or [str(state.config.feed_limit)])[0])
             except ValueError:
                 limit = state.config.feed_limit
             limit = max(1, min(limit, 100))
+            try:
+                offset = int((query.get("offset") or ["0"])[0])
+            except ValueError:
+                offset = 0
+            offset = max(0, min(offset, 100_000))
             force = (query.get("refresh") or ["0"])[0] in {"1", "true", "yes"}
             try:
-                result = state.feeds.get(feed, limit, force, search_query)
+                result = state.feeds.get(
+                    feed,
+                    limit,
+                    force,
+                    search_query,
+                    channel_id,
+                    offset,
+                )
             except YtdlpError as exc:
                 self._send_error_json(str(exc), HTTPStatus.BAD_GATEWAY)
                 return
             payload = result.to_dict()
             payload["auth"] = state.auth.to_dict()
             self._send_json(payload)
+
+        def _handle_comments(self, query: dict[str, list[str]]) -> None:
+            video_id = (query.get("video_id") or [""])[0].strip()
+            try:
+                validate_video_id(video_id)
+            except ValueError as exc:
+                self._send_error_json(str(exc), HTTPStatus.BAD_REQUEST)
+                return
+            try:
+                limit = int((query.get("limit") or ["300"])[0])
+            except ValueError:
+                limit = 300
+            limit = max(1, min(limit, 1000))
+            force = (query.get("refresh") or ["0"])[0] in {"1", "true", "yes"}
+            try:
+                result = state.comments.get(video_id, limit, force)
+            except YtdlpError as exc:
+                self._send_error_json(str(exc), HTTPStatus.BAD_GATEWAY)
+                return
+            self._send_json(result.to_dict())
 
         def _read_json(self) -> dict[str, object]:
             content_type = self.headers.get("Content-Type", "")
