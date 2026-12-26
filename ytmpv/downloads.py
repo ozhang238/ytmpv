@@ -4,13 +4,13 @@ import json
 import subprocess
 import threading
 import time
+import urllib.parse
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .mpv import Mpv, MpvError
-from .ytdlp import QUALITY_LABELS, Ytdlp, YtdlpError, clean_error, validate_video_id
+from .ytdlp import QUALITY_LABELS, Ytdlp, YtdlpError, clean_error, validate_playlist_id, validate_video_id
 
 
 @dataclass
@@ -21,7 +21,8 @@ class Job:
     channel: str
     thumbnail: str
     quality: str
-    play_when_done: bool
+    kind: str = "video"  # video | playlist
+    playlist_url: str = ""
     status: str = "queued"
     percent: float = 0.0
     downloaded_bytes: int | None = None
@@ -35,6 +36,13 @@ class Job:
     updated_at: float = field(default_factory=time.time)
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
     process: subprocess.Popen | None = field(default=None, repr=False)
+    download_dir: Path | None = field(default=None, repr=False)
+
+    @property
+    def stream_path(self) -> str:
+        if not self.filename or not self.download_dir:
+            return ""
+        return stream_path_for(self.filename, self.download_dir)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -45,7 +53,8 @@ class Job:
             "thumbnail": self.thumbnail,
             "quality": self.quality,
             "quality_label": QUALITY_LABELS.get(self.quality, self.quality),
-            "play_when_done": self.play_when_done,
+            "kind": self.kind,
+            "playlist_url": self.playlist_url,
             "status": self.status,
             "percent": round(self.percent, 2),
             "downloaded_bytes": self.downloaded_bytes,
@@ -53,6 +62,7 @@ class Job:
             "speed": self.speed,
             "eta": self.eta,
             "filename": Path(self.filename).name if self.filename else "",
+            "stream_path": self.stream_path,
             "error": self.error,
             "warning": self.warning,
             "created_at": self.created_at,
@@ -73,10 +83,23 @@ def parse_progress_line(line: str) -> dict[str, object] | None:
     return payload if isinstance(payload, dict) else None
 
 
+def stream_path_for(filename: str | Path, download_dir: Path) -> str:
+    if not filename:
+        return ""
+    try:
+        root = download_dir.expanduser().resolve()
+        path = Path(filename).expanduser().resolve()
+        relative = path.relative_to(root)
+    except (OSError, RuntimeError, ValueError):
+        return ""
+    if not relative.parts or any(part in {"", ".", ".."} for part in relative.parts):
+        return ""
+    return "/files/" + urllib.parse.quote(relative.as_posix(), safe="/")
+
+
 class DownloadManager:
-    def __init__(self, ytdlp: Ytdlp, mpv: Mpv, download_dir: Path) -> None:
+    def __init__(self, ytdlp: Ytdlp, download_dir: Path) -> None:
         self.ytdlp = ytdlp
-        self.mpv = mpv
         self.download_dir = download_dir
         self.jobs: dict[str, Job] = {}
         self.lock = threading.RLock()
@@ -89,7 +112,6 @@ class DownloadManager:
         channel: str,
         thumbnail: str,
         quality: str,
-        play_when_done: bool,
     ) -> dict[str, object]:
         validate_video_id(video_id)
         if quality not in QUALITY_LABELS:
@@ -101,7 +123,35 @@ class DownloadManager:
             channel=channel.strip()[:300],
             thumbnail=thumbnail.strip()[:2000],
             quality=quality,
-            play_when_done=play_when_done,
+            kind="video",
+            download_dir=self.download_dir,
+        )
+        with self.lock:
+            self.jobs[job.id] = job
+        self.executor.submit(self._run, job)
+        return job.to_dict()
+
+    def create_playlist(
+        self,
+        playlist_id: str,
+        title: str,
+        channel: str,
+        quality: str,
+    ) -> dict[str, object]:
+        validate_playlist_id(playlist_id)
+        if quality not in QUALITY_LABELS:
+            raise ValueError(f"Unknown quality: {quality}")
+        url = f"https://www.youtube.com/playlist?list={playlist_id}"
+        job = Job(
+            id=uuid.uuid4().hex[:12],
+            video_id="",
+            title=(title.strip()[:500] or "Playlist"),
+            channel=channel.strip()[:300],
+            thumbnail="",
+            quality=quality,
+            kind="playlist",
+            playlist_url=url,
+            download_dir=self.download_dir,
         )
         with self.lock:
             self.jobs[job.id] = job
@@ -133,15 +183,6 @@ class DownloadManager:
         job.updated_at = time.time()
         return job.to_dict()
 
-    def play(self, job_id: str) -> None:
-        job = self.get(job_id)
-        if job.status != "completed" or not job.filename:
-            raise ValueError("This download is not ready")
-        path = Path(job.filename)
-        if not path.is_file():
-            raise FileNotFoundError("The downloaded file no longer exists")
-        self.mpv.launch(str(path), job.title)
-
     def clear_finished(self) -> None:
         with self.lock:
             finished = {
@@ -172,7 +213,16 @@ class DownloadManager:
             return
 
         self.download_dir.mkdir(parents=True, exist_ok=True)
-        command = self.ytdlp.download_command(job.video_id, job.quality, self.download_dir)
+        try:
+            if job.kind == "playlist":
+                command = self.ytdlp.download_playlist_command(
+                    job.playlist_url, job.quality, self.download_dir
+                )
+            else:
+                command = self.ytdlp.download_command(job.video_id, job.quality, self.download_dir)
+        except Exception as exc:
+            self._update(job, status="failed", error=str(exc))
+            return
         self._update(job, status="downloading")
         output_lines: list[str] = []
         filepath = ""
@@ -255,32 +305,23 @@ class DownloadManager:
             self._update(job, status="failed", error=message, speed=None, eta=None)
             return
 
-        if filepath and Path(filepath).is_file():
-            final_path = Path(filepath)
+        final_path = None
+        if job.kind == "playlist":
+            final_path = None
         else:
-            final_path = self._find_output(job.video_id)
-        if final_path is None:
-            self._update(
-                job,
-                status="failed",
-                error="yt-dlp finished but the downloaded file could not be found",
-            )
-            return
+            if filepath and Path(filepath).is_file():
+                final_path = Path(filepath)
+            else:
+                final_path = self._find_output(job.video_id)
 
         self._update(
             job,
             status="completed",
-            filename=str(final_path),
+            filename=str(final_path) if final_path else "",
             percent=100.0,
             speed=None,
             eta=0,
         )
-
-        if job.play_when_done:
-            try:
-                self.mpv.launch(str(final_path), job.title)
-            except MpvError as exc:
-                self._update(job, warning=str(exc))
 
     def _find_output(self, video_id: str) -> Path | None:
         try:
@@ -314,4 +355,5 @@ __all__ = [
     "Job",
     "YtdlpError",
     "parse_progress_line",
+    "stream_path_for",
 ]

@@ -5,7 +5,6 @@ const ICONS = {
   play: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l10.5-6.5L8 5.5Z" fill="currentColor" stroke="none"/></svg>',
   download: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0 4-4m-4 4-4-4M5 21h14"/></svg>',
   cancel: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>',
-  folder: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h6l2 2h10v10H3V7Z"/></svg>',
   search: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>',
   comments: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a8 8 0 0 1-8 8H8l-4 3v-6.2A8 8 0 1 1 21 12Z"/></svg>',
   browser: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m10 9 5 3-5 3V9Z"/></svg>',
@@ -15,7 +14,6 @@ const STORAGE = {
   sort: "ytmpv.sort",
   group: "ytmpv.group",
   quality: "ytmpv.quality",
-  play: "ytmpv.play",
 };
 
 function stored(key, fallback) {
@@ -45,10 +43,14 @@ const state = {
   channelId: "",
   channelName: "",
   channelOptions: [],
+  subscriptionsLoaded: false,
+  subscriptionsLoading: false,
+  channelPlaylists: [],
+  playlistsLoading: false,
+  playlistsCollapsed: false,
   sort: stored(STORAGE.sort, "feed"),
   group: stored(STORAGE.group, "none"),
   quality: stored(STORAGE.quality, "best"),
-  playAfterDownload: stored(STORAGE.play, "1") === "1",
   loading: false,
   loadingMore: false,
   feedRequest: 0,
@@ -68,13 +70,18 @@ const elements = {
   searchInput: $("#searchInput"),
   searchBtn: $("#searchBtn"),
   sortSelect: $("#sortSelect"),
-  groupSelect: $("#groupSelect"),
   channelSelect: $("#channelSelect"),
   qualitySelect: $("#qualitySelect"),
-  playAfterDownload: $("#playAfterDownload"),
   feedMeta: $("#feedMeta"),
   feedContent: $("#feedContent"),
   feedMore: $("#feedMore"),
+  channelLayout: $("#channelLayout"),
+  channelFeed: $("#channelFeed"),
+  playlistsPanel: $("#playlistsPanel"),
+  playlistsList: $("#playlistsList"),
+  playlistsSummary: $("#playlistsSummary"),
+  playlistsToggle: $("#playlistsToggle"),
+  playlistsBody: $("#playlistsBody"),
   loadMoreBtn: $("#loadMoreBtn"),
   loadMoreLabel: $("#loadMoreLabel"),
   jobsPanel: $("#jobsPanel"),
@@ -83,7 +90,6 @@ const elements = {
   jobsSubtitle: $("#jobsSubtitle"),
   jobCount: $("#jobCount"),
   closeJobsBtn: $("#closeJobsBtn"),
-  openFolderBtn: $("#openFolderBtn"),
   clearJobsBtn: $("#clearJobsBtn"),
   scrim: $("#scrim"),
   toasts: $("#toasts"),
@@ -156,6 +162,28 @@ function formatBytes(bytes) {
   return `${value >= 100 ? value.toFixed(0) : value.toFixed(1)} ${units[unit]}`;
 }
 
+function formatViews(count) {
+  if (count === null || count === undefined || count === "") return "";
+  const n = Number(count);
+  if (!Number.isFinite(n)) return "";
+  try {
+    return new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 }).format(n) + " views";
+  } catch {
+    return `${n} views`;
+  }
+}
+
+function formatPublished(ts) {
+  if (!ts) return "";
+  const d = new Date(Number(ts) * 1000);
+  if (Number.isNaN(d.getTime())) return "";
+  try {
+    return new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" }).format(d);
+  } catch {
+    return d.toLocaleDateString();
+  }
+}
+
 function formatEta(seconds) {
   if (seconds === null || seconds === undefined) return "";
   const total = Math.max(0, Math.floor(Number(seconds)));
@@ -208,15 +236,8 @@ function updateNotice() {
       title: "Feed unavailable.",
       text: state.feedData.warning,
       command: noAuth
-        ? "python3 -m ytmpv --cookies-from-browser 'firefox:/path/to/profile'"
+        ? "python3 -m ytmpv --cookies ~/.config/ytmpv/cookies.txt"
         : "",
-    });
-    return;
-  }
-  if (state.status && !state.status.mpv.available) {
-    setNotice({
-      title: "mpv not found.",
-      text: "Downloads still work, but streaming and automatic playback are disabled.",
     });
     return;
   }
@@ -231,10 +252,6 @@ async function loadStatus() {
     elements.authBadge.className = `auth-badge ${configured ? "is-ok" : "is-warn"}`;
     elements.authLabel.textContent = status.auth.label;
     elements.authBadge.title = `${status.auth.label} · ${status.yt_dlp.version || "yt-dlp"}`;
-    const mpvAvailable = Boolean(status.mpv.available);
-    elements.playAfterDownload.disabled = !mpvAvailable;
-    elements.playAfterDownload.closest(".switch").classList.toggle("is-disabled", !mpvAvailable);
-    elements.playAfterDownload.checked = mpvAvailable && state.playAfterDownload;
     updateNotice();
   } catch (error) {
     elements.authBadge.className = "auth-badge is-warn";
@@ -344,8 +361,8 @@ function createCard(video, index) {
   const hit = document.createElement("button");
   hit.type = "button";
   hit.className = "thumb-hit";
-  hit.dataset.action = "play";
-  hit.setAttribute("aria-label", `Play ${video.title} in MPV`);
+  hit.dataset.action = "browser";
+  hit.setAttribute("aria-label", `Play ${video.title} in browser`);
 
   const isLive = video.live_status === "is_live";
   const duration = document.createElement("span");
@@ -354,11 +371,10 @@ function createCard(video, index) {
 
   const actions = document.createElement("div");
   actions.className = "thumb-actions";
-  const browserButton = createButton("Browser", "browser", "browser");
-  browserButton.title = "Watch in browser";
+  const watchButton = createButton("Watch", "play", "browser", true);
+  watchButton.title = "Watch in browser";
   actions.append(
-    createButton("Watch", "play", "play", true),
-    browserButton,
+    watchButton,
     createButton("Download", "download", "download"),
     createButton("Comments", "comments", "comments"),
   );
@@ -384,16 +400,25 @@ function createCard(video, index) {
 
   const channelRow = document.createElement("div");
   channelRow.className = "channel-row";
-  const channel = document.createElement("span");
-  channel.className = "channel-name";
-  channel.textContent = video.channel;
-  channelRow.append(channelAvatar(video.channel), channel);
+  const channel = document.createElement("button");
+  channel.type = "button";
+  channel.className = "channel-name channel-link";
+  channel.textContent = video.channel || "YouTube";
+  channel.title = "View this channel";
+  if (video.channel_id) {
+    channel.dataset.channelId = video.channel_id;
+    channel.dataset.channelName = video.channel || "";
+  }
+  channelRow.append(channelAvatar(video.channel || "YouTube"), channel);
 
   const meta = document.createElement("div");
   meta.className = "video-meta";
-  const parts = ["YouTube"];
+  const parts = [];
+  const pub = formatPublished(video.timestamp);
+  if (pub) parts.push(pub);
   if (duration.textContent) parts.push(duration.textContent);
   if (isLive) parts.push("Live now");
+  if (!parts.length) parts.push("YouTube");
   meta.textContent = parts.join(" · ");
 
   body.append(title, channelRow, meta);
@@ -461,12 +486,11 @@ function renderChannelSelect() {
     elements.channelSelect.append(option);
   }
   elements.channelSelect.value = state.channelId;
-  elements.channelSelect.disabled =
-    state.channelOptions.length === 0 && !state.channelId;
+  elements.channelSelect.disabled = false;
 }
 
 function resetChannelOptions() {
-  state.channelOptions = [];
+  if (!state.subscriptionsLoaded) state.channelOptions = [];
   renderChannelSelect();
 }
 
@@ -497,7 +521,7 @@ function renderFeed() {
       const configured = state.feedData.auth?.configured;
       const command = configured
         ? ""
-        : "python3 -m ytmpv --cookies-from-browser 'firefox:/path/to/profile'";
+        : "python3 -m ytmpv --cookies ~/.config/ytmpv/cookies.txt";
       const text = configured
         ? `No videos came back. Sign in to YouTube in ${state.feedData.auth.label}, then refresh.`
         : "Give ytmpv a logged-in YouTube session to load your personal feed.";
@@ -613,6 +637,126 @@ function renderSearchPrompt(focus = false) {
   if (focus) elements.searchInput.focus();
 }
 
+function setPlaylistsCollapsed(collapsed) {
+  state.playlistsCollapsed = Boolean(collapsed);
+  if (!elements.playlistsPanel) return;
+  elements.playlistsPanel.classList.toggle("is-collapsed", state.playlistsCollapsed);
+  if (elements.playlistsToggle) {
+    elements.playlistsToggle.setAttribute("aria-expanded", String(!state.playlistsCollapsed));
+    elements.playlistsToggle.title = state.playlistsCollapsed ? "Expand playlists" : "Collapse playlists";
+  }
+}
+
+function renderPlaylists() {
+  const panel = elements.playlistsPanel;
+  const list = elements.playlistsList;
+  const layout = elements.channelLayout;
+  if (!panel || !list) return;
+  const inChannelView = Boolean(state.channelId);
+  if (layout) layout.classList.toggle("has-channel-pane", inChannelView);
+  panel.hidden = !inChannelView;
+  if (!inChannelView) {
+    list.replaceChildren();
+    return;
+  }
+  if (elements.playlistsSummary) {
+    elements.playlistsSummary.textContent = "Playlists";
+    elements.playlistsSummary.title = state.channelName || "Channel playlists";
+  }
+  setPlaylistsCollapsed(state.playlistsCollapsed);
+  list.replaceChildren();
+  if (state.playlistsLoading) {
+    const empty = document.createElement("div");
+    empty.className = "playlists-empty";
+    empty.textContent = "Loading playlists…";
+    list.append(empty);
+    return;
+  }
+  if (!state.channelPlaylists.length) {
+    const empty = document.createElement("div");
+    empty.className = "playlists-empty";
+    empty.textContent = "No playlists found for this channel.";
+    list.append(empty);
+    return;
+  }
+  for (const pl of state.channelPlaylists) {
+    const item = document.createElement("article");
+    item.className = "playlist-item";
+    const info = document.createElement("div");
+    info.className = "playlist-info";
+    const title = document.createElement("a");
+    title.className = "playlist-title";
+    title.href = `/playlist?list=${encodeURIComponent(pl.id)}`;
+    title.textContent = pl.title || "Untitled playlist";
+    const meta = document.createElement("div");
+    meta.className = "playlist-meta";
+    meta.textContent = pl.count ? `${pl.count} videos` : "Playlist";
+    info.append(title, meta);
+    const actions = document.createElement("div");
+    actions.className = "playlist-actions";
+    const view = document.createElement("a");
+    view.className = "small-button";
+    view.href = `/playlist?list=${encodeURIComponent(pl.id)}`;
+    view.textContent = "Open";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "small-button";
+    btn.dataset.playlistAction = "download";
+    btn.dataset.playlistId = pl.id;
+    btn.dataset.playlistTitle = pl.title || "Playlist";
+    btn.title = "Download playlist";
+    btn.append(icon("download"));
+    actions.append(view, btn);
+    item.append(info, actions);
+    list.append(item);
+  }
+}
+
+async function loadSubscriptions(refresh = false) {
+  if (state.subscriptionsLoading) return;
+  state.subscriptionsLoading = true;
+  try {
+    const data = await api(`/api/subscriptions${refresh ? "?refresh=1" : ""}`);
+    const channels = Array.isArray(data.channels)
+      ? data.channels
+          .filter((channel) => channel && channel.id && channel.name)
+          .map((channel) => ({ id: channel.id, name: channel.name }))
+      : [];
+    if (!channels.length) return;
+    const merged = new Map(channels.map((channel) => [channel.id, channel.name]));
+    if (state.channelId && state.channelName) {
+      merged.set(state.channelId, state.channelName);
+    }
+    state.channelOptions = [...merged.entries()]
+      .map(([id, name]) => ({ id, name }))
+      .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
+    state.subscriptionsLoaded = true;
+    renderChannelSelect();
+  } catch (error) {
+    if (!state.subscriptionsLoaded) {
+      console.warn("Could not load subscriptions:", error.message);
+    }
+  } finally {
+    state.subscriptionsLoading = false;
+  }
+}
+
+async function loadChannelPlaylists() {
+  if (!state.channelId || state.playlistsLoading) return;
+  state.playlistsLoading = true;
+  renderPlaylists();
+  try {
+    const data = await api(`/api/channel/playlists?channel_id=${encodeURIComponent(state.channelId)}`);
+    state.channelPlaylists = Array.isArray(data.playlists) ? data.playlists : [];
+  } catch (error) {
+    state.channelPlaylists = [];
+    showToast(error.message, "error");
+  } finally {
+    state.playlistsLoading = false;
+    renderPlaylists();
+  }
+}
+
 async function loadFeed(refresh = false, append = false) {
   if (state.feed === "search" && !state.searchQuery) {
     renderSearchPrompt(true);
@@ -660,7 +804,10 @@ async function loadFeed(refresh = false, append = false) {
       mergeChannelOptions(collectChannelOptions(state.videos));
       const current = state.videos.find((video) => video.channel_id === state.channelId);
       if (current?.channel) state.channelName = current.channel;
-    } else {
+      if (!state.channelPlaylists.length && !state.playlistsLoading) {
+        loadChannelPlaylists();
+      }
+    } else if (!state.subscriptionsLoaded) {
       state.channelOptions = collectChannelOptions(state.videos);
     }
     renderChannelSelect();
@@ -702,6 +849,30 @@ function selectFeedTab(feed) {
   }
 }
 
+function openChannelPage(channelId, channelName) {
+  if (!channelId) return;
+  state.channelId = channelId;
+  state.channelName = channelName || "";
+  state.feedData = null;
+  state.videos = [];
+  state.nextOffset = 0;
+  state.hasMore = false;
+  state.loading = false;
+  state.loadingMore = false;
+  state.feedRequest += 1;
+  state.channelPlaylists = [];
+  state.playlistsLoading = false;
+  state.feed = "subscriptions";
+  selectFeedTab("subscriptions");
+  updateSearchUi();
+  mergeChannelOptions([{ id: channelId, name: channelName || channelId }]);
+  renderChannelSelect();
+  renderLoadMore();
+  renderPlaylists();
+  loadChannelPlaylists();
+  loadFeed();
+}
+
 function setFeed(feed) {
   if (state.feed === feed) {
     if (feed === "search") loadFeed();
@@ -717,7 +888,10 @@ function setFeed(feed) {
   state.loading = false;
   state.loadingMore = false;
   state.feedRequest += 1;
+  state.channelPlaylists = [];
+  state.playlistsLoading = false;
   resetChannelOptions();
+  renderPlaylists();
   renderLoadMore();
   selectFeedTab(feed);
   updateSearchUi();
@@ -787,32 +961,6 @@ function closeBrowserPlayer() {
   browserTrigger = null;
 }
 
-async function streamVideo(video, button) {
-  if (!state.status?.mpv.available) {
-    showToast("mpv is not available", "error");
-    return;
-  }
-  const original = button.innerHTML;
-  button.disabled = true;
-  button.textContent = "Opening";
-  try {
-    await api("/api/stream", {
-      method: "POST",
-      body: JSON.stringify({
-        video_id: video.id,
-        title: video.title,
-        quality: state.quality,
-      }),
-    });
-    showToast(`Opening “${video.title}” in MPV`, "success");
-  } catch (error) {
-    showToast(error.message, "error");
-  } finally {
-    button.disabled = false;
-    button.innerHTML = original;
-  }
-}
-
 async function downloadVideo(video) {
   try {
     const job = await api("/api/download", {
@@ -823,7 +971,6 @@ async function downloadVideo(video) {
         channel: video.channel,
         thumbnail: video.thumbnail,
         quality: state.quality,
-        play: state.playAfterDownload && Boolean(state.status?.mpv.available),
       }),
     });
     openDrawer();
@@ -882,6 +1029,44 @@ function jobStatusClass(status) {
   return "";
 }
 
+function absoluteStreamUrl(job) {
+  if (!job || !job.stream_path) return "";
+  return new URL(job.stream_path, window.location.origin).toString();
+}
+
+function protocolPlayerUrl(job) {
+  const url = new URL("ytmpv://play");
+  url.searchParams.set("path", job.stream_path);
+  if (job.title) url.searchParams.set("title", job.title);
+  return url.toString();
+}
+
+async function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const area = document.createElement("textarea");
+  area.value = text;
+  area.setAttribute("readonly", "");
+  area.style.position = "fixed";
+  area.style.opacity = "0";
+  document.body.append(area);
+  area.select();
+  const copied = document.execCommand("copy");
+  area.remove();
+  if (!copied) throw new Error("Could not copy URL");
+}
+
+function launchProtocol(url) {
+  const link = document.createElement("a");
+  link.href = url;
+  link.style.display = "none";
+  document.body.append(link);
+  link.click();
+  link.remove();
+}
+
 function createJob(job) {
   const item = document.createElement("article");
   item.className = "job";
@@ -905,7 +1090,9 @@ function createJob(job) {
   title.textContent = job.title;
   const sub = document.createElement("div");
   sub.className = "job-sub";
-  sub.textContent = `${job.channel || "YouTube"} · ${job.quality_label}`;
+  sub.textContent = job.kind === "playlist"
+    ? `Playlist · ${job.quality_label}`
+    : `${job.channel || "YouTube"} · ${job.quality_label}`;
   info.append(title, sub);
 
   const badge = document.createElement("span");
@@ -960,13 +1147,18 @@ function createJob(job) {
 
   const actions = document.createElement("div");
   actions.className = "job-actions";
-  if (job.status === "completed") {
+  if (job.status === "completed" && job.stream_path) {
     const play = document.createElement("button");
     play.type = "button";
     play.className = "small-button";
     play.dataset.jobAction = "play";
-    play.append(icon("play"), document.createTextNode("Play in MPV"));
-    actions.append(play);
+    play.append(icon("play"), document.createTextNode("Play on Makio"));
+    const copy = document.createElement("button");
+    copy.type = "button";
+    copy.className = "small-button";
+    copy.dataset.jobAction = "copy";
+    copy.append(document.createTextNode("Copy URL"));
+    actions.append(play, copy);
   }
   if (["queued", "downloading", "processing"].includes(job.status)) {
     const cancel = document.createElement("button");
@@ -1012,14 +1204,27 @@ async function loadJobs() {
 }
 
 async function handleJobAction(jobId, action) {
+  const job = state.jobs.find((item) => item.id === jobId);
   try {
     if (action === "play") {
-      await api(`/api/jobs/${jobId}/play`, {
-        method: "POST",
-        body: "{}",
-      });
-      showToast("Opening in MPV", "success");
-    } else if (action === "cancel") {
+      if (!job?.stream_path) {
+        showToast("This download is not ready", "error");
+        return;
+      }
+      launchProtocol(protocolPlayerUrl(job));
+      showToast(`Opening “${job.title}” in mpv`, "success");
+      return;
+    }
+    if (action === "copy") {
+      if (!job?.stream_path) {
+        showToast("This download is not ready", "error");
+        return;
+      }
+      await copyText(absoluteStreamUrl(job));
+      showToast("Stream URL copied", "success");
+      return;
+    }
+    if (action === "cancel") {
       await api(`/api/jobs/${jobId}/cancel`, {
         method: "POST",
         body: "{}",
@@ -1034,15 +1239,20 @@ async function handleJobAction(jobId, action) {
 
 function initializeControls() {
   elements.sortSelect.value = state.sort;
-  elements.groupSelect.value = state.group;
   elements.qualitySelect.value = state.quality;
-  elements.playAfterDownload.checked = state.playAfterDownload;
 
   elements.feedTabs.forEach((tab) => {
     tab.addEventListener("click", () => setFeed(tab.dataset.feed));
   });
 
-  elements.refreshBtn.addEventListener("click", () => loadFeed(true));
+  elements.refreshBtn.addEventListener("click", () => {
+    loadFeed(true);
+    loadSubscriptions(true);
+    if (state.channelId) {
+      state.channelPlaylists = [];
+      loadChannelPlaylists();
+    }
+  });
 
   elements.searchInput.addEventListener("input", () => {
     state.query = elements.searchInput.value;
@@ -1064,12 +1274,6 @@ function initializeControls() {
     renderFeed();
   });
 
-  elements.groupSelect.addEventListener("change", () => {
-    state.group = elements.groupSelect.value;
-    store(STORAGE.group, state.group);
-    renderFeed();
-  });
-
   elements.loadMoreBtn.addEventListener("click", () => loadFeed(false, true));
 
   elements.channelSelect.addEventListener("change", () => {
@@ -1083,12 +1287,14 @@ function initializeControls() {
     state.loading = false;
     state.loadingMore = false;
     state.feedRequest += 1;
-    if (state.feed === "search") {
-      state.feed = "subscriptions";
-      selectFeedTab("subscriptions");
-      updateSearchUi();
-    }
+    state.channelPlaylists = [];
+    state.playlistsLoading = false;
+    state.feed = "subscriptions";
+    selectFeedTab("subscriptions");
+    updateSearchUi();
     renderLoadMore();
+    renderPlaylists();
+    if (state.channelId) loadChannelPlaylists();
     loadFeed();
   });
 
@@ -1097,28 +1303,56 @@ function initializeControls() {
     store(STORAGE.quality, state.quality);
   });
 
-  elements.playAfterDownload.addEventListener("change", () => {
-    state.playAfterDownload = elements.playAfterDownload.checked;
-    store(STORAGE.play, state.playAfterDownload ? "1" : "0");
-  });
-
-
   elements.feedContent.addEventListener("click", (event) => {
+    const channelBtn = event.target.closest(".channel-link[data-channel-id]");
+    if (channelBtn) {
+      openChannelPage(channelBtn.dataset.channelId, channelBtn.dataset.channelName || "");
+      return;
+    }
     const button = event.target.closest("[data-action]");
     if (!button) return;
     const card = button.closest(".card");
     if (!card) return;
     const video = state.videos.find((item) => item.id === card.dataset.id);
     if (!video) return;
-    if (button.dataset.action === "play") {
-      streamVideo(video, button);
-    } else if (button.dataset.action === "browser") {
+    if (button.dataset.action === "browser") {
       openBrowserPlayer(video, button);
     } else if (button.dataset.action === "download") {
       downloadVideo(video);
     } else if (button.dataset.action === "comments") {
       openComments(video);
     }
+  });
+
+  elements.playlistsList?.addEventListener("click", async (event) => {
+    const button = event.target.closest("[data-playlist-action]");
+    if (!button) return;
+    const playlistId = button.dataset.playlistId;
+    const playlistTitle = button.dataset.playlistTitle || "Playlist";
+    if (!playlistId) return;
+    button.disabled = true;
+    try {
+      await api("/api/download_playlist", {
+        method: "POST",
+        body: JSON.stringify({
+          playlist_id: playlistId,
+          title: playlistTitle,
+          channel: state.channelName || "",
+          quality: state.quality,
+        }),
+      });
+      showToast(`Downloading playlist “${playlistTitle}”`, "success");
+      openDrawer();
+      await loadJobs();
+    } catch (error) {
+      showToast(error.message, "error");
+    } finally {
+      button.disabled = false;
+    }
+  });
+
+  elements.playlistsToggle?.addEventListener("click", () => {
+    setPlaylistsCollapsed(!state.playlistsCollapsed);
   });
 
   elements.closePlayerBtn.addEventListener("click", closeBrowserPlayer);
@@ -1139,14 +1373,6 @@ function initializeControls() {
     const job = button.closest(".job");
     if (!job) return;
     handleJobAction(job.dataset.job, button.dataset.jobAction);
-  });
-
-  elements.openFolderBtn.addEventListener("click", async () => {
-    try {
-      await api("/api/downloads/open", { method: "POST", body: "{}" });
-    } catch (error) {
-      showToast(error.message, "error");
-    }
   });
 
   elements.clearJobsBtn.addEventListener("click", async () => {
@@ -1191,16 +1417,18 @@ function initializeControls() {
       loadFeed(true);
     } else if (event.key.toLowerCase() === "g") {
       event.preventDefault();
-      const next = state.group === "channel" ? "none" : "channel";
-      state.group = next;
-      elements.groupSelect.value = next;
-      store(STORAGE.group, next);
+      state.group = state.group === "channel" ? "none" : "channel";
+      store(STORAGE.group, state.group);
       renderFeed();
     }
   });
 
   window.setInterval(() => {
-    if (!document.hidden) loadJobs();
+    if (document.hidden) return;
+    const active = state.jobs.some((job) =>
+      ["queued", "downloading", "processing"].includes(job.status),
+    );
+    if (active || elements.jobsPanel.classList.contains("is-open")) loadJobs();
   }, 1600);
 }
 
@@ -1208,5 +1436,6 @@ initializeControls();
 updateSearchUi();
 renderSkeletons();
 loadStatus();
+loadSubscriptions();
 loadFeed();
 loadJobs();

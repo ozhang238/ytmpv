@@ -12,6 +12,7 @@ from .auth import AuthSource
 
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 CHANNEL_ID_RE = re.compile(r"^UC[A-Za-z0-9_-]{22}$")
+PLAYLIST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{10,}$")
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 FEED_URLS = {
@@ -113,6 +114,44 @@ class CommentResult:
 
 
 @dataclass
+class PlaylistListResult:
+    channel_id: str
+    channel_name: str
+    playlists: list[dict[str, object]]
+    fetched_at: float
+    from_cache: bool = False
+    warning: str = ""
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "channel_id": self.channel_id,
+            "channel_name": self.channel_name,
+            "playlists": self.playlists,
+            "count": len(self.playlists),
+            "fetched_at": self.fetched_at,
+            "from_cache": self.from_cache,
+            "warning": self.warning,
+        }
+
+
+@dataclass
+class SubscriptionResult:
+    channels: list[dict[str, str]]
+    fetched_at: float
+    from_cache: bool = False
+    warning: str = ""
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "channels": self.channels,
+            "count": len(self.channels),
+            "fetched_at": self.fetched_at,
+            "from_cache": self.from_cache,
+            "warning": self.warning,
+        }
+
+
+@dataclass
 class _EntryStats:
     total: int = 0
     skipped: int = 0
@@ -141,6 +180,19 @@ def validate_channel_id(channel_id: str) -> str:
     if not CHANNEL_ID_RE.fullmatch(channel_id or ""):
         raise ValueError("Invalid YouTube channel id")
     return channel_id
+
+
+def validate_playlist_id(playlist_id: str) -> str:
+    if not PLAYLIST_ID_RE.fullmatch(playlist_id or ""):
+        raise ValueError("Invalid YouTube playlist id")
+    return playlist_id
+
+
+def validate_playlist_list_id(playlist_id: str) -> str:
+    playlist_id = (playlist_id or "").strip()
+    if not PLAYLIST_ID_RE.fullmatch(playlist_id):
+        raise ValueError("Invalid YouTube playlist id")
+    return playlist_id
 
 
 def format_selector(quality: str) -> str:
@@ -262,6 +314,13 @@ def normalize_entry(
         timestamp = int(timestamp) if timestamp is not None else None
     except (TypeError, ValueError):
         timestamp = None
+    if timestamp is None and isinstance(entry.get("upload_date"), str):
+        try:
+            from datetime import datetime, timezone
+            ts = int(datetime.strptime(entry["upload_date"], "%Y%m%d").replace(tzinfo=timezone.utc).timestamp())
+            timestamp = ts
+        except Exception:
+            timestamp = None
 
     return {
         "id": video_id,
@@ -424,13 +483,13 @@ class Ytdlp:
         if not videos and not offset:
             if self.auth and self.auth.configured:
                 warning = (
-                    "No videos were returned. Your browser session may be signed out, "
-                    "or YouTube may have rejected the cookie lookup."
+                    "No videos were returned. Your cookie file may be expired, "
+                    "or YouTube may have rejected it."
                 )
             else:
                 warning = (
-                    "No personalized feed was returned. Run ytmpv with a logged-in "
-                    "browser profile or a Netscape cookies.txt file."
+                    "No personalized feed was returned. Run ytmpv with a Netscape "
+                    "cookies.txt file exported from a signed-in YouTube session."
                 )
 
         return FeedResult(
@@ -441,6 +500,161 @@ class Ytdlp:
             offset=offset,
             limit=limit,
             has_more=len(entries) >= limit,
+        )
+
+    def fetch_subscriptions(self) -> SubscriptionResult:
+        if not self.auth or not self.auth.configured:
+            return SubscriptionResult(
+                channels=[],
+                fetched_at=time.time(),
+                warning=(
+                    "Provide a cookies.txt file exported from a signed-in YouTube "
+                    "session to list all subscriptions."
+                ),
+            )
+        self.check()
+        command = [
+            *self.base_args(),
+            "--flat-playlist",
+            "--dump-single-json",
+            "https://www.youtube.com/feed/channels",
+        ]
+        payload = self._run_json(
+            command,
+            max(self.timeout, 120),
+            timeout_message="Timed out while loading subscriptions",
+            error_message="Could not load subscriptions",
+            empty_message="yt-dlp returned no subscription data",
+            invalid_message="yt-dlp returned invalid subscription data",
+        )
+
+        channels: dict[str, str] = {}
+        for entry in self._entries(payload):
+            if not isinstance(entry, dict):
+                continue
+            channel_id = entry.get("channel_id") or entry.get("id")
+            name = entry.get("channel") or entry.get("title") or entry.get("uploader")
+            if not isinstance(channel_id, str) or not CHANNEL_ID_RE.fullmatch(channel_id):
+                continue
+            if not isinstance(name, str) or not name.strip():
+                name = channel_id
+            channels[channel_id] = name.strip()
+
+        result = [
+            {"id": channel_id, "name": name}
+            for channel_id, name in channels.items()
+        ]
+        result.sort(key=lambda channel: channel["name"].casefold())
+        warning = ""
+        if not result:
+            warning = (
+                "No subscriptions were returned. Your cookie file may be "
+                "expired, or YouTube may have rejected it."
+            )
+        return SubscriptionResult(
+            channels=result,
+            fetched_at=time.time(),
+            warning=warning,
+        )
+
+    def fetch_channel_playlists(self, channel_id: str) -> PlaylistListResult:
+        validate_channel_id(channel_id)
+        self.check()
+        command = [
+            *self.base_args(),
+            "--flat-playlist",
+            "--dump-single-json",
+            f"https://www.youtube.com/channel/{channel_id}/playlists",
+        ]
+        payload = self._run_json(
+            command,
+            max(self.timeout, 120),
+            timeout_message="Timed out while loading playlists",
+            error_message="Could not load playlists",
+            empty_message="yt-dlp returned no playlist data",
+            invalid_message="yt-dlp returned invalid playlist data",
+        )
+        entries = self._entries(payload)
+        channel_name = payload.get("channel") or payload.get("uploader") or channel_id
+        if not isinstance(channel_name, str) or not channel_name.strip():
+            channel_name = channel_id
+        channel_name = str(channel_name).strip()
+        playlists: list[dict[str, object]] = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            pl_id = entry.get("id") or entry.get("playlist_id")
+            if not isinstance(pl_id, str) or not pl_id.startswith("PL") and not pl_id.startswith("UU") and "list=" in str(entry.get("url","")):
+                pass
+            if not isinstance(pl_id, str) or len(pl_id) < 10:
+                url = str(entry.get("url") or entry.get("webpage_url") or "")
+                m = re.search(r"[?&]list=([A-Za-z0-9_-]+)", url)
+                if m:
+                    pl_id = m.group(1)
+            if not isinstance(pl_id, str) or not pl_id:
+                continue
+            title = entry.get("title")
+            if not isinstance(title, str) or not title.strip():
+                title = pl_id
+            count = entry.get("playlist_count") or entry.get("n_entries") or entry.get("video_count")
+            try:
+                count_i = int(count) if count is not None else None
+            except (TypeError, ValueError):
+                count_i = None
+            playlists.append({
+                "id": pl_id,
+                "title": str(title).strip(),
+                "url": f"https://www.youtube.com/playlist?list={pl_id}",
+                "count": count_i,
+            })
+        warning = "" if playlists else "No playlists were returned for this channel."
+        return PlaylistListResult(
+            channel_id=channel_id,
+            channel_name=channel_name,
+            playlists=playlists,
+            fetched_at=time.time(),
+            warning=warning,
+        )
+
+    def fetch_playlist_videos(self, playlist_id: str, limit: int = 50, offset: int = 0) -> FeedResult:
+        validate_playlist_list_id(playlist_id)
+        self.check()
+        command = [
+            *self.base_args(),
+            *self._playlist_args(limit, offset),
+            "--dump-single-json",
+            f"https://www.youtube.com/playlist?list={playlist_id}",
+        ]
+        payload = self._run_json(
+            command,
+            max(self.timeout, 120),
+            timeout_message="Timed out while loading playlist",
+            error_message="Could not load playlist",
+            empty_message="yt-dlp returned no playlist data",
+            invalid_message="yt-dlp returned invalid playlist data",
+        )
+        entries = self._entries(payload)
+        title = payload.get("title")
+        playlist_title = str(title).strip() if isinstance(title, str) and title.strip() else "Playlist"
+        channel = payload.get("channel") or payload.get("uploader")
+        channel_name = str(channel).strip() if isinstance(channel, str) and channel.strip() else "YouTube"
+        channel_id = payload.get("channel_id")
+        channel_id = str(channel_id).strip() if isinstance(channel_id, str) else ""
+        videos = normalize_entries(
+            entries,
+            default_channel=channel_name,
+            default_channel_id=channel_id,
+            index_offset=offset,
+        )
+        return FeedResult(
+            feed="playlist",
+            videos=videos,
+            fetched_at=time.time(),
+            query=playlist_title,
+            offset=offset,
+            limit=limit,
+            has_more=len(entries) >= limit,
+            warning="" if videos or offset else "No videos in this playlist.",
         )
 
     def fetch_channel(self, channel_id: str, limit: int = 50, offset: int = 0) -> FeedResult:
@@ -580,32 +794,13 @@ class Ytdlp:
             has_more=len(comments) >= limit,
         )
 
-    def stream_command(self, video_id: str, quality: str) -> list[str]:
-        self.check()
-        validate_video_id(video_id)
-        selector = format_selector(quality)
-        if quality == "audio":
-            selector = "bestaudio/best"
-        command = [
-            *self.base_args(),
-            "--no-playlist",
-            "--no-mtime",
-            "--no-progress",
-            "-f",
-            selector,
-            "-o",
-            "-",
-        ]
-        if quality != "audio":
-            command.extend(["--merge-output-format", "mkv"])
-        command.append(f"https://www.youtube.com/watch?v={video_id}")
-        return command
-
     def download_command(
         self,
         video_id: str,
         quality: str,
         download_dir: Path,
+        *,
+        playlist: bool = False,
     ) -> list[str]:
         self.check()
         validate_video_id(video_id)
@@ -613,7 +808,6 @@ class Ytdlp:
         command = [
             *self.base_args(),
             "--newline",
-            "--no-playlist",
             "--no-mtime",
             "--continue",
             "--retries",
@@ -627,7 +821,53 @@ class Ytdlp:
             "-P",
             str(download_dir),
             "-o",
-            "%(title).180B [%(id)s].%(ext)s",
+            "%(playlist_title|channel).120B/%(playlist_index|000)s - %(title).150B [%(id)s].%(ext)s" if playlist else "%(title).180B [%(id)s].%(ext)s",
+            "--progress-template",
+            "download:%(progress)j",
+        ]
+        if not playlist:
+            command.extend(["--no-playlist"])
+        if quality == "audio":
+            command.extend(
+                [
+                    "--extract-audio",
+                    "--audio-format",
+                    "mp3",
+                    "--audio-quality",
+                    "0",
+                ]
+            )
+        else:
+            command.extend(["--merge-output-format", "mkv"])
+        command.append(f"https://www.youtube.com/watch?v={video_id}")
+        return command
+
+    def download_playlist_command(
+        self,
+        playlist_url: str,
+        quality: str,
+        download_dir: Path,
+    ) -> list[str]:
+        self.check()
+        selector = format_selector(quality)
+        command = [
+            *self.base_args(),
+            "--newline",
+            "--yes-playlist",
+            "--no-mtime",
+            "--continue",
+            "--retries",
+            "5",
+            "--fragment-retries",
+            "5",
+            "--concurrent-fragments",
+            "4",
+            "-f",
+            selector,
+            "-P",
+            str(download_dir),
+            "-o",
+            "%(playlist_title|channel|YouTube).120B/%(playlist_index|000)s - %(title).150B [%(id)s].%(ext)s",
             "--progress-template",
             "download:%(progress)j",
         ]
@@ -643,5 +883,5 @@ class Ytdlp:
             )
         else:
             command.extend(["--merge-output-format", "mkv"])
-        command.append(f"https://www.youtube.com/watch?v={video_id}")
+        command.append(playlist_url)
         return command

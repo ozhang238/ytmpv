@@ -9,27 +9,27 @@ from pathlib import Path
 
 from ytmpv.auth import AuthSource
 from ytmpv.downloads import Job
-from ytmpv.server import AppConfig, build_server
-from ytmpv.ytdlp import CommentResult, FeedResult
+from ytmpv.server import AppConfig, _prune_cache, build_server
+from ytmpv.ytdlp import CommentResult, FeedResult, SubscriptionResult
 
 
 class ServerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
-        fake_mpv = Path(cls.tmp.name) / "fake-mpv"
-        fake_mpv.write_text("#!/bin/sh\nexit 0\n")
-        fake_mpv.chmod(0o755)
+        cls.root = Path(cls.tmp.name)
+        cls.download_dir = cls.root / "downloads"
+        cls.download_dir.mkdir()
+        cls.outside = cls.root / "secret.txt"
+        cls.outside.write_bytes(b"secret")
         config = AppConfig(
-            host="127.0.0.1",
+            host="0.0.0.0",
             port=0,
-            download_dir=Path(cls.tmp.name),
+            download_dir=cls.download_dir,
             ytdlp_bin="/bin/true",
-            mpv_bin=str(fake_mpv),
-            open_browser=False,
         )
         cls.server, cls.state = build_server(
-            config, AuthSource("browser", "firefox:test", "Test browser")
+            config, AuthSource("cookies", "/tmp/cookies.txt", "Cookie file · cookies.txt")
         )
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
@@ -48,6 +48,19 @@ class ServerTests(unittest.TestCase):
         with urllib.request.urlopen(self.base + path, timeout=5) as response:
             return response.status, response.read()
 
+    def request(self, path, method="GET", headers=None):
+        request = urllib.request.Request(
+            self.base + path, method=method, headers=headers or {}
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                return response.status, dict(response.headers), response.read()
+        except urllib.error.HTTPError as error:
+            try:
+                return error.code, dict(error.headers), error.read()
+            finally:
+                error.close()
+
     def post(self, path, payload):
         request = urllib.request.Request(
             self.base + path,
@@ -64,11 +77,24 @@ class ServerTests(unittest.TestCase):
             finally:
                 error.close()
 
+    def test_cache_prunes_expired_and_oldest_entries(self):
+        now = time.time()
+        cache = {
+            "expired": FeedResult(feed="home", videos=[], fetched_at=now - 11),
+            "oldest": FeedResult(feed="home", videos=[], fetched_at=now - 5),
+            "newer": FeedResult(feed="home", videos=[], fetched_at=now - 1),
+            "newest": FeedResult(feed="home", videos=[], fetched_at=now),
+        }
+        _prune_cache(cache, ttl=10, now=now, max_entries=2)
+        self.assertEqual(set(cache), {"newer", "newest"})
+
     def test_index(self):
         status, body = self.get("/")
         self.assertEqual(status, 200)
         self.assertIn(b"ytmpv", body)
         self.assertIn(b"browserPlayer", body)
+        self.assertNotIn(b"playAfterDownload", body)
+        self.assertNotIn(b"openFolderBtn", body)
 
     def test_status(self):
         status, body = self.get("/api/status")
@@ -76,7 +102,8 @@ class ServerTests(unittest.TestCase):
         payload = json.loads(body)
         self.assertEqual(payload["name"], "ytmpv")
         self.assertTrue(payload["auth"]["configured"])
-        self.assertTrue(payload["mpv"]["available"])
+        self.assertNotIn("mpv", payload)
+        self.assertEqual(payload["download_dir"], str(self.download_dir))
         self.assertEqual(len(payload["qualities"]), 8)
 
     def test_static_asset(self):
@@ -84,6 +111,9 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"loadFeed", body)
         self.assertIn(b"openBrowserPlayer", body)
+        self.assertIn(b"Play on Makio", body)
+        self.assertNotIn(b"/api/stream", body)
+        self.assertNotIn(b"playAfterDownload", body)
 
     def test_bad_feed(self):
         with self.assertRaises(urllib.error.HTTPError) as context:
@@ -96,10 +126,10 @@ class ServerTests(unittest.TestCase):
         status, body = self.get("/comments?video_id=uPOLtwCXjpc")
         self.assertEqual(status, 200)
         self.assertIn(b"Comments", body)
-        self.assertIn(b"watchBtn", body)
         self.assertIn(b"browserBtn", body)
         self.assertIn(b"downloadBtn", body)
         self.assertIn(b"browserPlayer", body)
+        self.assertNotIn(b"watchBtn", body)
         self.assertNotIn(b"Open on YouTube", body)
 
     def test_security_headers_allow_youtube_embed(self):
@@ -177,19 +207,16 @@ class ServerTests(unittest.TestCase):
         self.addCleanup(error.close)
         self.assertEqual(error.code, 400)
 
-    def test_stream_launches_mpv(self):
-        original = self.state.ytdlp.stream_command
-        self.state.ytdlp.stream_command = lambda video_id, quality: ["sh", "-c", "exit 0"]
-        self.addCleanup(setattr, self.state.ytdlp, "stream_command", original)
-        status, payload = self.post(
-            "/api/stream",
-            {"video_id": "uPOLtwCXjpc", "quality": "360", "title": "Test"},
-        )
-        self.assertEqual(status, 200)
-        self.assertEqual(payload["mode"], "stream")
+    def test_removed_desktop_endpoints(self):
+        for path in ("/api/stream", "/api/downloads/open"):
+            status, payload = self.post(path, {})
+            self.assertEqual(status, 404)
+            self.assertIn("error", payload)
+        status, payload = self.post("/api/jobs/abc123/play", {})
+        self.assertEqual(status, 404)
 
-    def test_play_completed_job(self):
-        clip = Path(self.tmp.name) / "clip.mkv"
+    def test_completed_job_has_stable_stream_path(self):
+        clip = self.download_dir / "Some Video [abc].mkv"
         clip.write_bytes(b"test")
         job = Job(
             id="abc123",
@@ -198,15 +225,83 @@ class ServerTests(unittest.TestCase):
             channel="Channel",
             thumbnail="",
             quality="360",
-            play_when_done=False,
             status="completed",
             filename=str(clip),
+            download_dir=self.download_dir,
         )
         self.state.downloads.jobs[job.id] = job
         self.addCleanup(self.state.downloads.jobs.pop, job.id, None)
-        status, payload = self.post(f"/api/jobs/{job.id}/play", {})
+        self.assertEqual(
+            job.to_dict()["stream_path"],
+            "/files/Some%20Video%20%5Babc%5D.mkv",
+        )
+        status, body = self.get("/api/jobs")
         self.assertEqual(status, 200)
-        self.assertTrue(payload["ok"])
+        jobs = json.loads(body)["jobs"]
+        saved = next(item for item in jobs if item["id"] == job.id)
+        self.assertEqual(saved["stream_path"], "/files/Some%20Video%20%5Babc%5D.mkv")
+
+    def test_file_full_head_and_ranges(self):
+        clip = self.download_dir / "stream test.mkv"
+        clip.write_bytes(b"0123456789")
+        url = "/files/stream%20test.mkv"
+
+        status, headers, body = self.request(url)
+        self.assertEqual(status, 200)
+        self.assertEqual(body, b"0123456789")
+        self.assertEqual(headers["Accept-Ranges"], "bytes")
+        self.assertEqual(headers["Content-Length"], "10")
+        self.assertEqual(headers["Content-Type"], "video/x-matroska")
+
+        status, headers, body = self.request(url, method="HEAD")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Content-Length"], "10")
+        self.assertEqual(body, b"")
+
+        status, headers, body = self.request(url, headers={"Range": "bytes=2-5"})
+        self.assertEqual(status, 206)
+        self.assertEqual(headers["Content-Range"], "bytes 2-5/10")
+        self.assertEqual(headers["Content-Length"], "4")
+        self.assertEqual(body, b"2345")
+
+        status, headers, body = self.request(url, headers={"Range": "bytes=7-"})
+        self.assertEqual(status, 206)
+        self.assertEqual(headers["Content-Range"], "bytes 7-9/10")
+        self.assertEqual(body, b"789")
+
+        status, headers, body = self.request(url, headers={"Range": "bytes=-3"})
+        self.assertEqual(status, 206)
+        self.assertEqual(headers["Content-Range"], "bytes 7-9/10")
+        self.assertEqual(body, b"789")
+
+        status, headers, body = self.request(url, headers={"Range": "bytes=20-30"})
+        self.assertEqual(status, 416)
+        self.assertEqual(headers["Content-Range"], "bytes */10")
+
+        status, headers, body = self.request(url, headers={"Range": "bytes=5-2"})
+        self.assertEqual(status, 416)
+
+    def test_file_serves_nested_audio(self):
+        folder = self.download_dir / "A Playlist"
+        folder.mkdir()
+        (folder / "track.mp3").write_bytes(b"audio")
+        status, headers, body = self.request("/files/A%20Playlist/track.mp3")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Content-Type"], "audio/mpeg")
+        self.assertEqual(body, b"audio")
+
+    def test_file_rejects_traversal_and_outside_symlinks(self):
+        (self.download_dir / "link.txt").symlink_to(self.outside)
+        for path in (
+            "/files/%2e%2e/secret.txt",
+            "/files/%2e%2e%2fsecret.txt",
+            "/files/%2Fetc%2Fpasswd",
+            "/files/link.txt",
+            "/files/",
+            "/files/missing.mkv",
+        ):
+            status, _, _ = self.request(path)
+            self.assertEqual(status, 404, path)
 
     def test_watch_later_feed(self):
         original = self.state.ytdlp.fetch_feed
@@ -283,6 +378,29 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(payload["limit"], 10)
         self.assertTrue(payload["has_more"])
         self.assertEqual(payload["next_offset"], 60)
+
+    def test_subscriptions_api(self):
+        original = self.state.ytdlp.fetch_subscriptions
+        calls = []
+
+        def fake_fetch_subscriptions():
+            calls.append(True)
+            return SubscriptionResult(
+                channels=[
+                    {"id": "UCO2QPmnJFjdvJ6ch-pe27dQ", "name": "Alpha"},
+                    {"id": "UCyDW--JiQ31af4zPaNqKotQ", "name": "Beta"},
+                ],
+                fetched_at=time.time(),
+            )
+
+        self.state.ytdlp.fetch_subscriptions = fake_fetch_subscriptions
+        self.addCleanup(setattr, self.state.ytdlp, "fetch_subscriptions", original)
+        status, body = self.get("/api/subscriptions?refresh=1")
+        self.assertEqual(status, 200)
+        payload = json.loads(body)
+        self.assertEqual(calls, [True])
+        self.assertEqual(payload["count"], 2)
+        self.assertEqual(payload["channels"][0]["name"], "Alpha")
 
     def test_channel_feed(self):
         original = self.state.ytdlp.fetch_channel

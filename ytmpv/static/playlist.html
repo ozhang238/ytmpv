@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Playlist · ytmpv</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/style.css?v=20261225-1">
+  <link rel="stylesheet" href="/static/comments.css?v=20261225-1">
+  <script src="/static/playlist.js?v=20261225-1" defer></script>
+</head>
+<body class="comments-page">
+  <header class="comments-topbar">
+    <div class="comments-topbar-inner">
+      <a class="brand" href="/">
+        <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5L8 5.5Z"/></svg></span>
+        <span class="brand-name">ytmpv</span>
+      </a>
+      <a class="text-button" href="/">Back to home</a>
+      <div class="comments-topbar-actions">
+        <button class="small-button" id="downloadPlaylistBtn" type="button" hidden>Download playlist</button>
+      </div>
+    </div>
+  </header>
+  <main class="comments-main playlist-main">
+    <section class="comments-stage">
+      <div class="comments-stage-inner">
+        <section class="comments-hero">
+          <div class="comments-hero-copy">
+            <p class="comments-kicker">Playlist</p>
+            <h1 id="playlistTitle">Loading playlist</h1>
+            <p class="comments-subtitle" id="playlistSubtitle">Fetching playlist videos…</p>
+          </div>
+        </section>
+        <section class="comments-section">
+          <div class="comments-section-head">
+            <h2>Videos</h2>
+          </div>
+          <div class="comments-list" id="playlistContent"></div>
+          <div class="comments-more" id="playlistMore" hidden>
+            <button class="load-more-button" id="playlistLoadMore" type="button">Load more</button>
+            <p class="comments-more-note" id="playlistLoadMoreLabel"></p>
+          </div>
+        </section>
+      </div>
+    </section>
+  </main>
+  <div class="browser-player" id="browserPlayer" hidden>
+    <div class="browser-player-panel" role="dialog" aria-modal="true" aria-labelledby="browserPlayerTitle">
+      <header class="browser-player-head">
+        <h2 id="browserPlayerTitle">Watch in browser</h2>
+        <button class="icon-button" id="closePlayerBtn" type="button" title="Close player" aria-label="Close player">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+        </button>
+      </header>
+      <div class="browser-player-frame">
+        <iframe id="browserFrame" title="YouTube video player" src="about:blank" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowfullscreen referrerpolicy="strict-origin-when-cross-origin"></iframe>
+      </div>
+    </div>
+  </div>
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+</body>
+</html>

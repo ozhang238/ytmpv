@@ -27,7 +27,6 @@ const state = {
   hasMore: false,
   data: null,
   loading: false,
-  status: null,
   quality: stored(QUALITY_KEY, "best"),
 };
 
@@ -37,7 +36,6 @@ const elements = {
   videoChannel: $("#videoChannel"),
   videoTitle: $("#videoTitle"),
   videoMeta: $("#videoMeta"),
-  watchBtn: $("#watchBtn"),
   browserBtn: $("#browserBtn"),
   downloadBtn: $("#downloadBtn"),
   qualitySelect: $("#qualitySelect"),
@@ -131,50 +129,6 @@ function showToast(message, kind = "") {
   }, 4200);
 }
 
-function updateWatchAvailability() {
-  if (!state.status) return;
-  const available = Boolean(state.status.mpv.available);
-  elements.watchBtn.disabled = !available;
-  elements.watchBtn.title = available ? "Watch in MPV" : "mpv is not available";
-}
-
-async function loadStatus() {
-  try {
-    state.status = await api("/api/status");
-    updateWatchAvailability();
-  } catch {
-    state.status = null;
-  }
-}
-
-async function watchVideo() {
-  if (!state.data) return;
-  if (state.status && !state.status.mpv.available) {
-    showToast("mpv is not available", "error");
-    return;
-  }
-  const button = elements.watchBtn;
-  const original = button.innerHTML;
-  button.disabled = true;
-  button.textContent = "Opening…";
-  try {
-    await api("/api/stream", {
-      method: "POST",
-      body: JSON.stringify({
-        video_id: state.data.video_id,
-        title: state.data.title,
-        quality: state.quality,
-      }),
-    });
-    showToast(`Opening “${state.data.title}” in MPV`, "success");
-  } catch (error) {
-    showToast(error.message, "error");
-  } finally {
-    button.innerHTML = original;
-    updateWatchAvailability();
-  }
-}
-
 function openBrowserPlayer() {
   if (!state.data) return;
   const embed = new URL(
@@ -212,7 +166,6 @@ async function downloadVideo() {
         channel: state.data.channel,
         thumbnail: state.data.thumbnail,
         quality: state.quality,
-        play: false,
       }),
     });
     showToast(
@@ -329,22 +282,29 @@ function createComment(comment, children, depth, seen, replyCounts) {
     toggle.textContent = showLabel;
     toggle.setAttribute("aria-expanded", "false");
 
-    const thread = document.createElement("div");
-    thread.className = "comment-replies";
-    thread.hidden = true;
-    for (const reply of replies) {
-      const node = createComment(reply, children, depth + 1, seen, replyCounts);
-      if (node) thread.append(node);
-    }
+    let thread = null;
+    const renderThread = () => {
+      if (thread) return thread;
+      thread = document.createElement("div");
+      thread.className = "comment-replies";
+      thread.hidden = true;
+      for (const reply of replies) {
+        const node = createComment(reply, children, depth + 1, seen, replyCounts);
+        if (node) thread.append(node);
+      }
+      main.append(thread);
+      return thread;
+    };
 
     toggle.addEventListener("click", () => {
-      const wasHidden = thread.hidden;
-      thread.hidden = !wasHidden;
+      const wasHidden = thread ? thread.hidden : true;
+      const repliesElement = renderThread();
+      repliesElement.hidden = !wasHidden;
       toggle.setAttribute("aria-expanded", String(wasHidden));
       toggle.textContent = wasHidden ? "Hide replies" : showLabel;
     });
 
-    main.append(toggle, thread);
+    main.append(toggle);
   }
 
   return article;
@@ -491,7 +451,6 @@ async function loadComments(more = false) {
 }
 
 elements.commentsMoreBtn.addEventListener("click", () => loadComments(true));
-elements.watchBtn.addEventListener("click", watchVideo);
 elements.browserBtn.addEventListener("click", openBrowserPlayer);
 elements.downloadBtn.addEventListener("click", downloadVideo);
 elements.closePlayerBtn.addEventListener("click", closeBrowserPlayer);
@@ -512,5 +471,4 @@ elements.qualitySelect.addEventListener("change", () => {
   store(QUALITY_KEY, state.quality);
 });
 
-loadStatus();
 loadComments();

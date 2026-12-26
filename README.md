@@ -1,83 +1,91 @@
 # ytmpv
 
-A small local web app for browsing your personalized YouTube home, subscription, Watch Later, and Favorites feeds, then streaming or downloading videos with `yt-dlp` and watching them in `mpv`.
+A small headless web app for browsing your personalized YouTube home, subscription, Watch Later, and Favorites feeds, downloading videos with `yt-dlp` on a server, and streaming finished files to a local `mpv` player over HTTP.
 
-The interface is a thumbnail grid with titles, channels, durations, feed sorting, channel grouping, filtering, comment pages, download progress, and one-click MPV playback. Everything runs locally; there is no account setup, cloud service, or Python package dependency.
+It is designed for a home server (Asa) with a large media disk: ytmpv runs there with no display, audio device, browser, or MPV installation, stores downloads under `/media/Youtube`, and exposes finished files through a Range-capable `/files/...` endpoint. On the desktop (Makio), the UI stays in the browser and a small registered `ytmpv://` protocol handler launches local `mpv` with the server stream URL. No `/media` or NFS mount is required on the client.
+
+Everything is Python stdlib-only on the server; there is no account system, database, cloud service, or Python package dependency.
 
 ## Features
 
-- Personalized YouTube **Home**, **Subscriptions**, **Watch Later**, and **Favorites** feeds, using your existing browser login.
-- Automatic cookie discovery for Firefox, Zen, LibreWolf, Waterfox, Chromium, Chrome, Brave, Edge, and Vivaldi profiles.
-- Thumbnail cards with title, channel, duration, and live indicators.
-- Sort by feed order, last added, title, channel, or duration.
-- Group by channel and filter by title or channel name.
-- Pick a subscription from the channel picker to load that channel's recent uploads instead of only filtering the current feed.
-- Load more results beyond the first page for feeds, channel uploads, and searches.
-- Watch any feed video in MPV or the embedded browser player, download it, or open its comments page with nested, collapsible reply threads fetched locally through `yt-dlp`.
-- Choose download quality from best available down to 360p, or extract MP3 audio.
-- Live download progress with speed, ETA, cancellation, and recent-download playback.
-- Play directly in MPV at the selected resolution, streamed through yt-dlp without waiting for the full download.
-- Optional automatic MPV playback after a download completes.
+- Personalized YouTube **Home**, **Subscriptions**, **Watch Later**, and **Favorites** feeds, plus channel uploads, channel playlists, playlist pages, search, and comments.
+- Cookie-file authentication only: a Netscape `cookies.txt` exported from a signed-in browser session.
+- Thumbnail cards with title, channel, duration, live indicators, sorting, grouping, filtering, and pagination.
+- Comments pages with nested, collapsible reply threads fetched through `yt-dlp`.
+- Download quality from best available down to 360p, or extract MP3 audio. Playlists download into their own folders.
+- Live download progress with speed, ETA, cancellation, and a downloads drawer.
+- Finished downloads get stable stream paths based on their filename, not an ephemeral job ID, so links remain valid across server restarts.
+- File streaming at `/files/<url-encoded relative path>` with `GET` and `HEAD`, `Accept-Ranges: bytes`, `206 Partial Content`, `416 Range Not Satisfiable`, chunked transfer, and MIME types suitable for `mpv`.
+- Path confinement: only regular files inside the configured download directory are served; traversal and symlink escapes are rejected.
+- Main UI **Watch** opens YouTube's embedded player in the browser. Finished downloads have **Play on Makio** (launches `mpv` through the `ytmpv://` handler) and **Copy URL** controls.
 - No Node.js, no build step, and no Python third-party packages.
 
 ## Requirements
 
+Server (Asa):
+
 - Python 3.10 or newer
 - [`yt-dlp`](https://github.com/yt-dlp/yt-dlp)
-- [`mpv`](https://mpv.io/)
 - `ffmpeg` for merging high-quality video/audio streams and MP3 extraction
-- A Chromium- or Firefox-family browser signed in to YouTube for personalized feeds
+- A writable downloads directory, e.g. `/media/Youtube`
+- A Netscape-format cookie file exported from a signed-in YouTube session
+
+The server does **not** need a display, audio device, browser, `xdg-open`, or `mpv`.
+
+Desktop client (Makio) for **Play on Makio**:
+
+- `mpv`
+- The `ytmpv-player` protocol handler registered for `x-scheme-handler/ytmpv` (managed in `~/nixconf`)
+
+## Cookies
+
+Authentication is cookie-file only. Export cookies on a machine where you are signed in to YouTube (for example Makio's Zen profile):
+
+```sh
+yt-dlp \
+  --cookies-from-browser 'firefox:/home/ozhang/.config/zen/vd6sfp5t.Default Profile' \
+  --cookies /tmp/opencode/cookies.txt \
+  --simulate --flat-playlist \
+  'https://www.youtube.com/feed/subscriptions'
+install -m 0600 /tmp/opencode/cookies.txt /tmp/opencode/cookies.private.txt
+rm -f /tmp/opencode/cookies.txt
+```
+
+Copy the resulting file to the server without adding it to Git or the Nix store, for example:
+
+```sh
+install -m 0600 /tmp/opencode/cookies.private.txt ~/.config/ytmpv/cookies.txt
+```
+
+On Asa the systemd service runs as `ozhang` and reads `/home/ozhang/.config/ytmpv/cookies.txt`. Keep the file mode `0600`, and never commit it to `~/nixconf` or `~/Projects/ytmpv`.
+
+The app resolves the cookie file in this order:
+
+1. `--cookies FILE`
+2. `YTMPV_COOKIES`
+3. `~/.config/ytmpv/cookies.txt`
+4. `~/.local/share/ytmpv/cookies.txt`
+
+Refresh the file when feeds become empty or downloads start failing because the YouTube session expired.
 
 ## Run
 
+From the repository:
+
 ```sh
-cd ~/Projects/ytmpv
-python3 -m ytmpv
+python3 -m ytmpv \
+  --host 127.0.0.1 \
+  --port 8765 \
+  --download-dir /media/Youtube
 ```
 
-Or use the launcher:
+The bundled launcher works the same way:
 
 ```sh
 ./bin/ytmpv
 ```
 
-Open `http://127.0.0.1:8765/`. The browser opens automatically when a graphical session is available.
-
-The app auto-detects the most recently used browser profile that contains YouTube cookies. In this environment it selects:
-
-```text
-Zen · vd6sfp5t.Default Profile
-```
-
-## Cookie options
-
-Use an explicit profile:
-
-```sh
-python3 -m ytmpv --cookies-from-browser 'firefox:/path/to/profile'
-```
-
-`--cookies-from-browser` accepts the same browser/profile syntax as yt-dlp. For example:
-
-```sh
-python3 -m ytmpv --cookies-from-browser firefox
-python3 -m ytmpv --cookies-from-browser 'chromium:/home/me/.config/chromium/Default'
-```
-
-Use a Netscape-format cookie file:
-
-```sh
-python3 -m ytmpv --cookies ~/cookies.txt
-```
-
-The app also looks for `~/.config/ytmpv/cookies.txt`, `~/.local/share/ytmpv/cookies.txt`, and these environment variables:
-
-```sh
-YTMPV_COOKIES_FROM_BROWSER='firefox:/path/to/profile' python3 -m ytmpv
-YTMPV_COOKIES=~/cookies.txt python3 -m ytmpv
-```
-
-If the feed is empty, make sure the selected browser profile is signed in to YouTube and refresh the page.
+The server binds to `127.0.0.1:8765` by default. On Asa it is published privately through Tailscale Serve at `https://asa.tailf77a26.ts.net:8443`; the LAN/tailnet firewall does not expose the raw port.
 
 ## Options
 
@@ -86,55 +94,76 @@ If the feed is empty, make sure the selected browser profile is signed in to You
 --port PORT                     HTTP port (default: 8765)
 --download-dir DIR              Download directory (default: ~/Downloads/ytmpv)
 --cookies FILE                  Netscape cookies.txt file
---cookies-from-browser SPEC     yt-dlp browser cookie source
 --yt-dlp PATH                   yt-dlp executable
---mpv PATH                      mpv executable
 --feed-limit N                  Maximum videos per feed (default: 50, max: 100)
---no-open                       Do not open a browser automatically
 --version                       Print the version
 ```
 
-Environment equivalents: `YTMPV_HOST`, `YTMPV_PORT`, `YTMPV_DOWNLOAD_DIR`, `YTMPV_YTDLP`, `YTMPV_MPV`, `YTMPV_FEED_LIMIT`.
+Environment equivalents: `YTMPV_HOST`, `YTMPV_PORT`, `YTMPV_DOWNLOAD_DIR`, `YTMPV_YTDLP`, `YTMPV_FEED_LIMIT`, `YTMPV_COOKIES`.
+
+## Streaming and playback
+
+Finished single-video downloads are exposed at:
+
+```text
+/files/<url-encoded relative path under the download directory>
+```
+
+Examples:
+
+```text
+/files/My%20Video%20%5Babc123%5D.mkv
+/files/A%20Playlist/001%20-%20Track%20%5Babc123%5D.mp3
+```
+
+`GET` without a range returns `200 OK`. `HEAD` returns headers only. A valid single `Range` request returns `206 Partial Content`, `Content-Range`, and the requested bytes; unsatisfiable or malformed ranges return `416` with `Content-Range: bytes */<size>`. The endpoint validates the decoded path, resolves symlinks, and rejects anything outside the download directory.
+
+### Makio protocol handler
+
+Clicking **Play on Makio** in the downloads drawer opens a custom URL like:
+
+```text
+ytmpv://play?path=%2Ffiles%2FMy%20Video%20%5Babc123%5D.mkv&title=My%20Video
+```
+
+The desktop handler is intentionally strict:
+
+- Only the `ytmpv` scheme and `play` host/action are accepted.
+- The `path` must be a relative path beginning with `/files/`, with no `..`, `.`, control characters, backslashes, or query/fragment injection.
+- The path segments are normalized and percent-encoded before building the stream URL.
+- The origin is fixed to the Asa Tailscale HTTPS origin (`https://asa.tailf77a26.ts.net:8443`); the handler never accepts arbitrary hosts, `file://` URLs, or local filesystem paths.
+- The handler launches `mpv` detached with the validated HTTPS stream URL and title.
+
+**Copy URL** copies the absolute stream URL using `window.location.origin`, so it works whether the UI was opened through Tailscale HTTPS or another trusted origin.
 
 ## How it works
 
-- The home feed comes from YouTube's recommended feed endpoint through `yt-dlp`.
-- The subscriptions feed comes from YouTube's subscription feed endpoint through `yt-dlp`.
-- The Watch Later feed comes from your `list=WL` playlist through `yt-dlp`, so it needs a signed-in session. Playlist order is last added first.
-- The Favorites feed comes from your Liked videos playlist (`list=LL`) through `yt-dlp`, so it also needs a signed-in session.
-- Channel uploads come from `youtube.com/channel/<id>/videos` through `yt-dlp`, using the same flat extraction as feeds.
-- Comments pages fetch up to 300 comments (top comments plus nested replies) through `yt-dlp`, with **Load more comments** expanding the request to 600 and then 1000 comments.
-- yt-dlp reads cookies from your browser for personalization and video access.
-- Playback runs yt-dlp as a detached process, pipes its merged output into a detached MPV process, and reports launch failures immediately.
-- Downloads run in background workers, two at a time, with progress parsed from yt-dlp's JSON progress output. MPV starts on the finished file when requested.
+- Feeds come from YouTube's feed/playlist/channel endpoints through `yt-dlp` using the configured cookie file.
+- yt-dlp receives `--cookies <file>` for feeds, subscriptions, comments, and downloads.
+- Downloads run in background workers, two at a time, with progress parsed from yt-dlp's JSON progress output.
+- Single-video jobs record the finished file path and derive `stream_path` from its path relative to the download directory. Playlist downloads land in per-playlist folders; their individual files are still reachable directly through `/files/...`.
 - Feed results are cached for five minutes per feed/page; the refresh button forces a new request.
-- Pagination uses `offset` and `--playlist-start`, so each Load more click fetches the next page instead of re-fetching from the beginning.
+- Pagination uses `offset` and `--playlist-start`, so **Load more** fetches the next page instead of re-fetching from the beginning.
+- The browser player uses YouTube's embedded player; **Watch** opens it. **Download** queues the video on the server.
+- There is no `/api/stream`, `/api/downloads/open`, or server-side MPV mode. The server never needs to open files or spawn a player.
+
+## NixOS deployment in `~/nixconf`
+
+- `modules/features/media/ytmpv-server.nix` builds ytmpv from the local `~/Projects/ytmpv` path input and runs it on Asa as `ozhang` on `127.0.0.1:8765`, with `--download-dir /media/Youtube`, `RequiresMountsFor=/media/Youtube`, and a Tailscale Serve publisher on HTTPS port `8443`. Port `443` remains Vaultwarden.
+- `modules/features/desktop/ytmpv-client.nix` installs the `ytmpv-player` handler script and Hjem desktop entry on Makio and registers `x-scheme-handler/ytmpv` via `xdg.mime`.
+- The Asa service expects `/home/ozhang/.config/ytmpv/cookies.txt`; the directory is created by tmpfiles but the cookie file must be copied there manually with mode `0600`.
 
 ## Notes and limitations
 
-- The grid loads one page at a time with a Load more button rather than infinite scroll.
-- The channel picker lists channels present in the currently loaded feed. Subscriptions without a video in that feed won't appear until you load more or they upload.
-- Watch Later entries do not expose per-video added timestamps, so last-added ordering relies on the playlist order from YouTube.
-- Comments are loaded on demand and can take several seconds for popular videos. Reply threads are collapsed until expanded, and the page is capped at 1000 comments.
-- The browser player uses YouTube's embedded player, so playback depends on the video allowing embedding.
+- ytmpv has no authentication. Keep it bound to loopback and publish it only through Tailscale Serve; do not expose it to untrusted networks.
+- Personalized feeds depend on a valid cookie file. If a feed is empty, re-export the cookies from a signed-in session and refresh.
 - Feed metadata from yt-dlp's flat extraction does not include view counts or exact publish dates, so those sorts are not offered.
-- Personalized feeds depend on yt-dlp being able to read a signed-in browser session. Some Chromium setups require an explicit keyring suffix.
+- Watch Later entries do not expose per-video added timestamps, so last-added ordering relies on YouTube's playlist order.
+- Comments load on demand and can take several seconds for popular videos; reply threads are collapsed until expanded and capped at 1000 comments.
+- The embedded browser player depends on the video allowing embedding.
+- Playlist job entries do not have a single file to stream; open the playlist folder files directly or download individual videos for one-click playback.
 - YouTube changes frequently; keep `yt-dlp` up to date if feeds or downloads break.
-- The server has no authentication. It binds to loopback by default. Do not expose it to untrusted networks.
 - Downloading may be subject to YouTube's terms of service and the rights of content owners. Use it for content you are permitted to download.
-
-## Similar projects
-
-Before building this, these related projects were reviewed:
-
-- [yt-tui](https://github.com/EugeneShtoka/yt-tui) — a feature-rich terminal YouTube client with recommendations, subscriptions, downloads, and playback.
-- [gtktube](https://github.com/keredson/gtktube) — a GTK4 YouTube player with a personalized home feed, subscriptions, and local history.
-- [my-yt](https://github.com/christian-fei/my-yt) — a local web YouTube frontend focused on subscriptions and offline playback.
-- [BorgorTube](https://github.com/BorgorNinja/BorgorTube) — a self-hosted web client with in-browser HLS streaming, MPV pop-out, and downloads.
-- [yt-downloader-webui](https://github.com/mason-larobina/yt-downloader-webui) — a single-binary yt-dlp web UI with browser cookies and download queues.
-- [MeTube](https://github.com/alexta69/metube) — a widely used self-hosted yt-dlp download manager.
-
-`ytmpv` is intentionally smaller: no framework, no database, no Docker, no account system. It concentrates on the personalized Home/Subscriptions grid and two local MPV workflows: stream now or download then play.
 
 ## Tests
 

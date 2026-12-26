@@ -1,5 +1,6 @@
 import unittest
 
+from ytmpv.auth import AuthSource
 from ytmpv.ytdlp import (
     FEED_URLS,
     Ytdlp,
@@ -151,12 +152,47 @@ class YtdlpTests(unittest.TestCase):
         self.assertEqual(clean_error(text), "Video unavailable")
         self.assertEqual(clean_error("", "fallback"), "fallback")
 
-    def test_stream_command_pipes_to_stdout(self):
-        command = Ytdlp(binary="sh").stream_command("dQw4w9WgXcQ", "360")
-        self.assertIn("height<=360", command[command.index("-f") + 1])
-        self.assertEqual(command[command.index("-o") + 1], "-")
-        self.assertIn("--merge-output-format", command)
-        self.assertEqual(command[-1], "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+    def test_subscriptions_command_and_sort(self):
+        ytdlp = Ytdlp(
+            binary="sh",
+            auth=AuthSource("cookies", "/tmp/cookies.txt", "Cookie file · cookies.txt"),
+        )
+        commands = []
+
+        def fake_run(command, timeout, **kwargs):
+            commands.append(command)
+            return {
+                "entries": [
+                    {
+                        "channel_id": "UCyDW--JiQ31af4zPaNqKotQ",
+                        "channel": "Beta Channel",
+                        "title": "Beta",
+                    },
+                    {
+                        "id": "UCO2QPmnJFjdvJ6ch-pe27dQ",
+                        "title": "Alpha Channel",
+                    },
+                    {"id": "not-a-channel", "title": "Ignored"},
+                ]
+            }
+
+        ytdlp._run_json = fake_run
+        result = ytdlp.fetch_subscriptions()
+        self.assertEqual(commands[0][-1], "https://www.youtube.com/feed/channels")
+        self.assertIn("--flat-playlist", commands[0])
+        self.assertEqual(
+            result.channels,
+            [
+                {"id": "UCO2QPmnJFjdvJ6ch-pe27dQ", "name": "Alpha Channel"},
+                {"id": "UCyDW--JiQ31af4zPaNqKotQ", "name": "Beta Channel"},
+            ],
+        )
+        self.assertEqual(result.to_dict()["count"], 2)
+
+    def test_subscriptions_require_auth(self):
+        result = Ytdlp(binary="sh").fetch_subscriptions()
+        self.assertEqual(result.channels, [])
+        self.assertTrue(result.warning)
 
     def test_comments_command_expands_limits(self):
         ytdlp = Ytdlp(binary="sh")
@@ -195,11 +231,6 @@ class YtdlpTests(unittest.TestCase):
         payload = result.to_dict()
         self.assertTrue(payload["has_more"])
         self.assertEqual(payload["next_limit"], 4)
-
-    def test_audio_stream_command_skips_merge(self):
-        command = Ytdlp(binary="sh").stream_command("dQw4w9WgXcQ", "audio")
-        self.assertEqual(command[command.index("-f") + 1], "bestaudio/best")
-        self.assertNotIn("--merge-output-format", command)
 
 
 if __name__ == "__main__":

@@ -6,8 +6,8 @@
   <meta name="color-scheme" content="dark">
   <title>ytmpv</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/static/style.css?v=20261114-5">
-  <script src="/static/app.js?v=20261114-5" defer></script>
+  <link rel="stylesheet" href="/static/style.css?v=20261225-1">
+  <script src="/static/app.js?v=20261225-1" defer></script>
 </head>
 <body>
   <header class="topbar">
@@ -66,15 +66,7 @@
         </select>
       </label>
 
-      <label class="select-wrap">
-        <span>Group</span>
-        <select id="groupSelect">
-          <option value="none">None</option>
-          <option value="channel">Channel</option>
-        </select>
-      </label>
-
-      <label class="select-wrap">
+<label class="select-wrap">
         <span>Channel</span>
         <select id="channelSelect" disabled>
           <option value="">All channels</option>
@@ -95,22 +87,32 @@
         </select>
       </label>
 
-      <label class="switch">
-        <input id="playAfterDownload" type="checkbox" checked>
-        <span class="switch-track" aria-hidden="true"><span></span></span>
-        <span>Play after download (MPV)</span>
-      </label>
-
       <span class="feed-meta" id="feedMeta"></span>
     </section>
 
-    <div id="feedContent" aria-live="polite">
-      <div class="skeleton-grid" id="skeletonGrid"></div>
-    </div>
+    <div class="channel-layout" id="channelLayout">
+      <aside class="playlists-panel" id="playlistsPanel" hidden>
+        <div class="playlists-head">
+          <button class="playlists-toggle" id="playlistsToggle" type="button" aria-expanded="true" aria-controls="playlistsBody" title="Collapse playlists">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+          </button>
+          <h2 id="playlistsSummary">Playlists</h2>
+        </div>
+        <div class="playlists-body" id="playlistsBody">
+          <div class="playlists-list" id="playlistsList"></div>
+        </div>
+      </aside>
 
-    <div class="feed-more" id="feedMore" hidden>
-      <button class="load-more-button" id="loadMoreBtn" type="button">Load more</button>
-      <span id="loadMoreLabel"></span>
+      <div class="channel-feed" id="channelFeed">
+        <div id="feedContent" aria-live="polite">
+          <div class="skeleton-grid" id="skeletonGrid"></div>
+        </div>
+
+        <div class="feed-more" id="feedMore" hidden>
+          <button class="load-more-button" id="loadMoreBtn" type="button">Load more</button>
+          <span id="loadMoreLabel"></span>
+        </div>
+      </div>
     </div>
   </main>
 
@@ -127,10 +129,6 @@
       </button>
     </div>
     <div class="jobs-tools">
-      <button class="text-button" id="openFolderBtn" type="button">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h6l2 2h10v10H3V7Z"/></svg>
-        Open folder
-      </button>
       <button class="text-button" id="clearJobsBtn" type="button">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3m-8 0 1 13h8l1-13"/></svg>
         Clear finished

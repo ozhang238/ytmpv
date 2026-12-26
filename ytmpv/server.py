@@ -4,7 +4,6 @@ import dataclasses
 import json
 import mimetypes
 import re
-import subprocess
 import threading
 import time
 import urllib.parse
@@ -16,19 +15,38 @@ from pathlib import Path
 from . import __version__
 from .auth import AuthSource
 from .downloads import DownloadManager
-from .mpv import Mpv, MpvError
 from .ytdlp import (
     QUALITY_LABELS,
     CommentResult,
     FeedResult,
+    PlaylistListResult,
+    SubscriptionResult,
     Ytdlp,
     YtdlpError,
     validate_channel_id,
+    validate_playlist_id,
+    validate_playlist_list_id,
     validate_video_id,
 )
 
 STATIC_DIR = Path(__file__).parent / "static"
-JOB_PATH_RE = re.compile(r"^/api/jobs/([a-f0-9]+)/(cancel|play)$")
+JOB_PATH_RE = re.compile(r"^/api/jobs/([a-f0-9]+)/cancel$")
+MIME_TYPES = {
+    ".mkv": "video/x-matroska",
+    ".webm": "video/webm",
+    ".mp4": "video/mp4",
+    ".m4v": "video/x-m4v",
+    ".mov": "video/quicktime",
+    ".ts": "video/mp2t",
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".opus": "audio/ogg",
+    ".ogg": "audio/ogg",
+    ".flac": "audio/flac",
+    ".wav": "audio/wav",
+    ".vtt": "text/vtt",
+    ".srt": "application/x-subrip",
+}
 
 
 @dataclass
@@ -37,10 +55,28 @@ class AppConfig:
     port: int = 8765
     download_dir: Path = Path.home() / "Downloads" / "ytmpv"
     ytdlp_bin: str = "yt-dlp"
-    mpv_bin: str = "mpv"
     feed_limit: int = 50
     feed_ttl: int = 300
-    open_browser: bool = True
+
+
+def _prune_cache(
+    cache: dict[str, object],
+    ttl: float,
+    now: float,
+    max_entries: int,
+) -> None:
+    for key, entry in list(cache.items()):
+        fetched_at = getattr(entry, "fetched_at", 0)
+        if now - fetched_at >= ttl:
+            cache.pop(key, None)
+    overflow = len(cache) - max_entries
+    if overflow > 0:
+        oldest = sorted(
+            cache.items(),
+            key=lambda item: getattr(item[1], "fetched_at", 0),
+        )[:overflow]
+        for key, _ in oldest:
+            cache.pop(key, None)
 
 
 class FeedService:
@@ -79,6 +115,7 @@ class FeedService:
         key = self._cache_key(feed, query, channel_id, limit, offset)
         now = time.time()
         with self.lock:
+            _prune_cache(self.cache, self.ttl, now, 128)
             cached = self.cache.get(key)
             fetch_lock = self.fetch_locks.setdefault(key, threading.Lock())
         if cached and not force and now - cached.fetched_at < self.ttl:
@@ -129,6 +166,7 @@ class CommentService:
         key = f"{video_id}:{limit}"
         now = time.time()
         with self.lock:
+            _prune_cache(self.cache, self.ttl, now, 64)
             cached = self.cache.get(key)
             fetch_lock = self.fetch_locks.setdefault(key, threading.Lock())
         if cached and not force and now - cached.fetched_at < self.ttl:
@@ -157,29 +195,54 @@ class CommentService:
             return result
 
 
+class SubscriptionService:
+    def __init__(self, ytdlp: Ytdlp, ttl: int = 300) -> None:
+        self.ytdlp = ytdlp
+        self.ttl = ttl
+        self.lock = threading.Lock()
+        self.cache: SubscriptionResult | None = None
+
+    def get(self, force: bool = False) -> SubscriptionResult:
+        now = time.time()
+        with self.lock:
+            cached = self.cache
+            if cached and not force and now - cached.fetched_at < self.ttl:
+                return dataclasses.replace(cached, from_cache=True)
+            try:
+                result = self.ytdlp.fetch_subscriptions()
+            except YtdlpError as exc:
+                if cached:
+                    return dataclasses.replace(
+                        cached,
+                        warning=f"Could not refresh subscriptions: {exc}",
+                        from_cache=True,
+                    )
+                raise
+            self.cache = result
+            return result
+
+
 class AppState:
     def __init__(self, config: AppConfig, auth: AuthSource) -> None:
         self.config = config
         self.auth = auth
         self.started_at = time.time()
         self.ytdlp = Ytdlp(config.ytdlp_bin, auth)
-        self.mpv = Mpv(config.mpv_bin)
         self.feeds = FeedService(self.ytdlp, config.feed_ttl)
         self.comments = CommentService(self.ytdlp, config.feed_ttl)
+        self.subscriptions = SubscriptionService(self.ytdlp, config.feed_ttl)
         self.downloads = DownloadManager(
             self.ytdlp,
-            self.mpv,
             config.download_dir.expanduser(),
         )
         self.created_files: set[str] = set()
         self.ytdlp_version = self._safe_version(self.ytdlp.version)
-        self.mpv_version = self._safe_version(self.mpv.version)
 
     @staticmethod
     def _safe_version(function) -> str:
         try:
             return function()
-        except (YtdlpError, MpvError, OSError):
+        except (YtdlpError, OSError):
             return ""
 
     def status(self) -> dict[str, object]:
@@ -190,11 +253,6 @@ class AppState:
                 "available": self.ytdlp.available(),
                 "version": self.ytdlp_version,
                 "binary": self.config.ytdlp_bin,
-            },
-            "mpv": {
-                "available": self.mpv.available(),
-                "version": self.mpv_version,
-                "binary": self.config.mpv_bin,
             },
             "auth": self.auth.to_dict(),
             "download_dir": str(self.config.download_dir.expanduser()),
@@ -207,6 +265,40 @@ class AppState:
 
 def _json_bytes(payload: object) -> bytes:
     return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+
+def _mime_type(path: Path) -> str:
+    return MIME_TYPES.get(path.suffix.lower()) or mimetypes.guess_type(str(path))[0] or "application/octet-stream"
+
+
+def _parse_range(header: str, size: int) -> tuple[int, int]:
+    if size <= 0:
+        raise ValueError("Range not satisfiable")
+    value = header.strip()
+    if not value.lower().startswith("bytes="):
+        raise ValueError("Invalid range")
+    spec = value[6:].strip()
+    if not spec or "," in spec:
+        raise ValueError("Invalid range")
+    start_text, sep, end_text = spec.partition("-")
+    if not sep:
+        raise ValueError("Invalid range")
+    if not start_text:
+        if not end_text.isdigit():
+            raise ValueError("Invalid range")
+        suffix = int(end_text)
+        if suffix <= 0:
+            raise ValueError("Invalid range")
+        return max(0, size - suffix), size - 1
+    if not start_text.isdigit() or (end_text and not end_text.isdigit()):
+        raise ValueError("Invalid range")
+    start = int(start_text)
+    if start >= size:
+        raise ValueError("Range not satisfiable")
+    end = int(end_text) if end_text else size - 1
+    if end < start:
+        raise ValueError("Invalid range")
+    return start, min(end, size - 1)
 
 
 def create_handler(state: AppState):
@@ -238,7 +330,8 @@ def create_handler(state: AppState):
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            if self.command != "HEAD":
+                self.wfile.write(body)
 
         def _send_error_json(self, message: str, status: int = 400) -> None:
             self._send_json({"error": message}, status)
@@ -249,7 +342,7 @@ def create_handler(state: AppState):
             except OSError:
                 self._send_error_json("Not found", HTTPStatus.NOT_FOUND)
                 return
-            content_type = mimetypes.guess_type(str(path))[0] or "application/octet-stream"
+            content_type = _mime_type(path)
             if path.suffix == ".js":
                 content_type = "text/javascript; charset=utf-8"
             elif path.suffix == ".css":
@@ -264,7 +357,94 @@ def create_handler(state: AppState):
             self.send_header("Cache-Control", "public, max-age=3600" if cache else "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def _send_range_not_satisfiable(self, size: int) -> None:
+            body = _json_bytes({"error": "Requested range not satisfiable"})
+            self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+            self._security_headers()
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Range", f"bytes */{size}")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def _serve_download(self, raw_path: str, head: bool = False) -> None:
+            root = state.config.download_dir.expanduser().resolve()
+            try:
+                decoded = urllib.parse.unquote(raw_path, encoding="utf-8", errors="strict")
+            except UnicodeDecodeError:
+                self._send_error_json("Not found", HTTPStatus.NOT_FOUND)
+                return
+            if not decoded or "\x00" in decoded or "\\" in decoded:
+                self._send_error_json("Not found", HTTPStatus.NOT_FOUND)
+                return
+            relative = Path(decoded)
+            if relative.is_absolute() or any(part in {"", ".", ".."} for part in relative.parts):
+                self._send_error_json("Not found", HTTPStatus.NOT_FOUND)
+                return
+            try:
+                candidate = (root / relative).resolve()
+            except (OSError, RuntimeError):
+                self._send_error_json("Not found", HTTPStatus.NOT_FOUND)
+                return
+            if (candidate != root and root not in candidate.parents) or not candidate.is_file():
+                self._send_error_json("Not found", HTTPStatus.NOT_FOUND)
+                return
+            try:
+                file = candidate.open("rb")
+            except OSError:
+                self._send_error_json("Not found", HTTPStatus.NOT_FOUND)
+                return
+
+            with file:
+                size = file.seek(0, 2)
+                file.seek(0)
+                range_header = self.headers.get("Range")
+                start, end, partial = 0, size - 1, False
+                if range_header:
+                    try:
+                        start, end = _parse_range(range_header, size)
+                    except ValueError:
+                        self._send_range_not_satisfiable(size)
+                        return
+                    partial = True
+                length = max(0, end - start + 1) if size > 0 else 0
+                self.send_response(
+                    HTTPStatus.PARTIAL_CONTENT if partial else HTTPStatus.OK
+                )
+                self._security_headers()
+                self.send_header("Content-Type", _mime_type(candidate))
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Cache-Control", "private, max-age=0, must-revalidate")
+                if partial:
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                self.send_header("Content-Length", str(length))
+                self.end_headers()
+                if head or length <= 0:
+                    return
+                file.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = file.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    try:
+                        self.wfile.write(chunk)
+                    except (BrokenPipeError, ConnectionResetError):
+                        return
+                    remaining -= len(chunk)
+
+        def do_HEAD(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path.startswith("/files/"):
+                self._serve_download(parsed.path.removeprefix("/files/"), head=True)
+                return
+            self.send_response(HTTPStatus.NOT_FOUND)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
         def do_GET(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
@@ -276,6 +456,57 @@ def create_handler(state: AppState):
                 return
             if path == "/api/feed":
                 self._handle_feed(query)
+                return
+            if path == "/api/subscriptions":
+                force = (query.get("refresh") or ["0"])[0] in {"1", "true", "yes"}
+                try:
+                    result = state.subscriptions.get(force)
+                except YtdlpError as exc:
+                    self._send_error_json(str(exc), HTTPStatus.BAD_GATEWAY)
+                    return
+                self._send_json(result.to_dict())
+                return
+            if path == "/api/channel/playlists":
+                channel_id = (query.get("channel_id") or [""])[0].strip()
+                try:
+                    validate_channel_id(channel_id)
+                except ValueError as exc:
+                    self._send_error_json(str(exc), HTTPStatus.BAD_REQUEST)
+                    return
+                force = (query.get("refresh") or ["0"])[0] in {"1", "true", "yes"}
+                try:
+                    # simple cache via ytdlp call each time; could add service later
+                    result = state.ytdlp.fetch_channel_playlists(channel_id)
+                except YtdlpError as exc:
+                    self._send_error_json(str(exc), HTTPStatus.BAD_GATEWAY)
+                    return
+                self._send_json(result.to_dict())
+                return
+            if path == "/api/playlist":
+                pl_id = (query.get("list") or [""])[0].strip()
+                try:
+                    validate_playlist_list_id(pl_id)
+                except ValueError as exc:
+                    self._send_error_json(str(exc), HTTPStatus.BAD_REQUEST)
+                    return
+                try:
+                    limit = int((query.get("limit") or ["50"])[0])
+                except ValueError:
+                    limit = 50
+                limit = max(1, min(limit, 100))
+                try:
+                    offset = int((query.get("offset") or ["0"])[0])
+                except ValueError:
+                    offset = 0
+                offset = max(0, min(offset, 100_000))
+                try:
+                    result = state.ytdlp.fetch_playlist_videos(pl_id, limit, offset)
+                except YtdlpError as exc:
+                    self._send_error_json(str(exc), HTTPStatus.BAD_GATEWAY)
+                    return
+                payload = result.to_dict()
+                payload["playlist_id"] = pl_id
+                self._send_json(payload)
                 return
             if path == "/api/comments":
                 self._handle_comments(query)
@@ -289,11 +520,17 @@ def create_handler(state: AppState):
                     }
                 )
                 return
+            if path.startswith("/files/"):
+                self._serve_download(path.removeprefix("/files/"))
+                return
             if path == "/":
                 self._send_file(STATIC_DIR / "index.html")
                 return
             if path == "/comments":
                 self._send_file(STATIC_DIR / "comments.html")
+                return
+            if path == "/playlist":
+                self._send_file(STATIC_DIR / "playlist.html")
                 return
             if path == "/favicon.svg":
                 self._send_file(STATIC_DIR / "favicon.svg", cache=True)
@@ -414,11 +651,17 @@ def create_handler(state: AppState):
             if path == "/api/download":
                 self._handle_download(payload)
                 return
-            if path == "/api/stream":
-                self._handle_stream(payload)
-                return
-            if path == "/api/downloads/open":
-                self._open_download_dir()
+            if path == "/api/download_playlist":
+                playlist_id = str(payload.get("playlist_id", ""))
+                title = str(payload.get("title", ""))
+                channel = str(payload.get("channel", ""))
+                quality = str(payload.get("quality", "best"))
+                try:
+                    job = state.downloads.create_playlist(playlist_id, title, channel, quality)
+                except (ValueError, YtdlpError) as exc:
+                    self._send_error_json(str(exc), HTTPStatus.BAD_REQUEST)
+                    return
+                self._send_json({"job": job}, HTTPStatus.CREATED)
                 return
             if path == "/api/downloads/clear":
                 state.downloads.clear_finished()
@@ -427,18 +670,12 @@ def create_handler(state: AppState):
 
             match = JOB_PATH_RE.match(path)
             if match:
-                job_id, action = match.groups()
+                job_id = match.group(1)
                 try:
-                    if action == "cancel":
-                        job = state.downloads.cancel(job_id)
-                        self._send_json({"job": job})
-                    else:
-                        state.downloads.play(job_id)
-                        self._send_json({"ok": True})
+                    job = state.downloads.cancel(job_id)
+                    self._send_json({"job": job})
                 except KeyError:
                     self._send_error_json("Download not found", HTTPStatus.NOT_FOUND)
-                except (ValueError, FileNotFoundError, MpvError) as exc:
-                    self._send_error_json(str(exc), HTTPStatus.BAD_REQUEST)
                 return
 
             self._send_error_json("Not found", HTTPStatus.NOT_FOUND)
@@ -449,9 +686,6 @@ def create_handler(state: AppState):
             title = str(payload.get("title", ""))
             channel = str(payload.get("channel", ""))
             thumbnail = str(payload.get("thumbnail", ""))
-            play = bool(payload.get("play", False))
-            if not state.mpv.available() and play:
-                play = False
             try:
                 job = state.downloads.create(
                     video_id,
@@ -459,46 +693,12 @@ def create_handler(state: AppState):
                     channel,
                     thumbnail,
                     quality,
-                    play,
                 )
             except (ValueError, YtdlpError) as exc:
                 self._send_error_json(str(exc), HTTPStatus.BAD_REQUEST)
                 return
             self._send_json({"job": job}, HTTPStatus.CREATED)
 
-        def _handle_stream(self, payload: dict[str, object]) -> None:
-            video_id = str(payload.get("video_id", ""))
-            quality = str(payload.get("quality", "best"))
-            title = str(payload.get("title", "ytmpv"))
-            if not state.mpv.available():
-                self._send_error_json("mpv is not installed or not on PATH", HTTPStatus.BAD_REQUEST)
-                return
-            if quality == "audio":
-                quality = "best"
-            try:
-                command = state.ytdlp.stream_command(video_id, quality)
-                state.mpv.play_stream(command, title)
-            except (ValueError, YtdlpError, MpvError) as exc:
-                self._send_error_json(str(exc), HTTPStatus.BAD_GATEWAY)
-                return
-            self._send_json({"ok": True, "mode": "stream"})
-
-        def _open_download_dir(self) -> None:
-            directory = state.config.download_dir.expanduser()
-            directory.mkdir(parents=True, exist_ok=True)
-            command = ["xdg-open", str(directory)]
-            try:
-                subprocess.Popen(
-                    command,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
-            except OSError as exc:
-                self._send_error_json(f"Could not open folder: {exc}", HTTPStatus.INTERNAL_SERVER_ERROR)
-                return
-            self._send_json({"ok": True})
 
     return Handler
 

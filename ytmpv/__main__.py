@@ -3,13 +3,10 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-import threading
-import webbrowser
 from pathlib import Path
 
 from . import __version__
 from .auth import discover_auth
-from .mpv import Mpv
 from .server import AppConfig, build_server
 from .ytdlp import Ytdlp
 
@@ -17,7 +14,7 @@ from .ytdlp import Ytdlp
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="ytmpv",
-        description="A local YouTube home and subscriptions grid for yt-dlp and mpv.",
+        description="A server-side YouTube home and subscriptions grid with yt-dlp downloads.",
     )
     parser.add_argument(
         "--host",
@@ -41,31 +38,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Netscape cookies.txt file",
     )
     parser.add_argument(
-        "--cookies-from-browser",
-        default=None,
-        metavar="BROWSER[:PROFILE]",
-        help="Browser cookie source understood by yt-dlp",
-    )
-    parser.add_argument(
         "--yt-dlp",
         default=os.environ.get("YTMPV_YTDLP", "yt-dlp"),
         help="yt-dlp executable (default: yt-dlp)",
-    )
-    parser.add_argument(
-        "--mpv",
-        default=os.environ.get("YTMPV_MPV", "mpv"),
-        help="mpv executable (default: mpv)",
     )
     parser.add_argument(
         "--feed-limit",
         type=int,
         default=int(os.environ.get("YTMPV_FEED_LIMIT", "50")),
         help="Maximum videos per feed (default: 50)",
-    )
-    parser.add_argument(
-        "--no-open",
-        action="store_true",
-        help="Do not open the browser automatically",
     )
     parser.add_argument("--version", action="version", version=f"ytmpv {__version__}")
     return parser.parse_args(argv)
@@ -79,24 +60,16 @@ def main(argv: list[str] | None = None) -> int:
         print("Install yt-dlp or pass --yt-dlp /path/to/yt-dlp", file=sys.stderr)
         return 1
 
-    mpv = Mpv(args.mpv)
-    if not mpv.available():
-        print(f"ytmpv: warning: mpv not found: {args.mpv}", file=sys.stderr)
-        print("Playback will be unavailable until mpv is installed.", file=sys.stderr)
-
     try:
-        auth = discover_auth(
-            browser=args.cookies_from_browser,
-            cookies_file=args.cookies,
-        )
+        auth = discover_auth(cookies_file=args.cookies)
     except FileNotFoundError as exc:
         print(f"ytmpv: {exc}", file=sys.stderr)
         return 1
 
     if not auth.configured:
-        print("ytmpv: warning: no browser cookies found; feeds may be empty.", file=sys.stderr)
+        print("ytmpv: warning: no cookie file found; feeds may be empty.", file=sys.stderr)
         print(
-            "Pass --cookies-from-browser 'firefox:/path/to/profile' or --cookies cookies.txt",
+            "Pass --cookies /path/to/cookies.txt or set YTMPV_COOKIES.",
             file=sys.stderr,
         )
 
@@ -105,9 +78,7 @@ def main(argv: list[str] | None = None) -> int:
         port=args.port,
         download_dir=Path(args.download_dir).expanduser(),
         ytdlp_bin=args.yt_dlp,
-        mpv_bin=args.mpv,
         feed_limit=max(1, min(args.feed_limit, 100)),
-        open_browser=not args.no_open,
     )
 
     try:
@@ -125,13 +96,6 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  downloads: {config.download_dir}")
     if host not in {"127.0.0.1", "::1", "localhost"}:
         print("  warning: the server is reachable beyond localhost", file=sys.stderr)
-
-    should_open = (
-        config.open_browser
-        and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
-    )
-    if should_open:
-        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
 
     try:
         server.serve_forever(poll_interval=0.5)
