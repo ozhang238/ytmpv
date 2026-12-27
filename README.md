@@ -150,7 +150,7 @@ The desktop handler is intentionally strict:
 ## NixOS deployment in `~/nixconf`
 
 - `modules/features/media/ytmpv-server.nix` builds ytmpv from the local `~/Projects/ytmpv` path input and runs it on Asa as `ozhang` on `127.0.0.1:8765`, with `--download-dir /media/Youtube`, `RequiresMountsFor=/media/Youtube`, and a Tailscale Serve publisher on HTTPS port `8443`. Port `443` remains Vaultwarden.
-- `modules/features/desktop/ytmpv-client.nix` installs the `ytmpv-player` handler script and Hjem desktop entry on Makio and registers `x-scheme-handler/ytmpv` via `xdg.mime`.
+- `modules/features/desktop/ytmpv-client.nix` installs the `ytmpv-player` handler script and Hjem desktop entry on the desktop client and registers `x-scheme-handler/ytmpv` via `xdg.mime`.
 - The Asa service expects `/home/ozhang/.config/ytmpv/cookies.txt`; the directory is created by tmpfiles but the cookie file must be copied there manually with mode `0600`.
 
 ## Notes and limitations
