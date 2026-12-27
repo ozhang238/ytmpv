@@ -14,6 +14,7 @@ Everything is Python stdlib-only on the server; there is no account system, data
 - Comments pages with nested, collapsible reply threads fetched through `yt-dlp`.
 - Download quality from best available down to 360p, or extract MP3 audio. Playlists download into their own folders.
 - Live download progress with speed, ETA, cancellation, and a downloads drawer.
+- Download management page at `/downloads` lists finished files on disk (including playlist folders) with **Open**, **Play in mpv**, and **Delete** actions.
 - Finished downloads get stable stream paths based on their filename, not an ephemeral job ID, so links remain valid across server restarts.
 - File streaming at `/files/<url-encoded relative path>` with `GET` and `HEAD`, `Accept-Ranges: bytes`, `206 Partial Content`, `416 Range Not Satisfiable`, chunked transfer, and MIME types suitable for `mpv`.
 - Path confinement: only regular files inside the configured download directory are served; traversal and symlink escapes are rejected.

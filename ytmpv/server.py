@@ -262,6 +262,77 @@ class AppState:
             "feed_limit": self.config.feed_limit,
         }
 
+    def _download_root(self) -> Path:
+        return self.config.download_dir.expanduser().resolve()
+
+    def list_downloads(self) -> list[dict[str, object]]:
+        root = self._download_root()
+        if not root.is_dir():
+            return []
+        files: list[dict[str, object]] = []
+        stack = [root]
+        while stack:
+            directory = stack.pop()
+            try:
+                children = list(directory.iterdir())
+            except OSError:
+                continue
+            for child in children:
+                if child.name.startswith(".") or child.name.endswith((".part", ".ytdl")):
+                    continue
+                try:
+                    if child.is_symlink():
+                        continue
+                    if child.is_dir():
+                        stack.append(child)
+                        continue
+                    if not child.is_file():
+                        continue
+                    relative = child.relative_to(root)
+                    stat = child.stat()
+                except (OSError, ValueError):
+                    continue
+                parent = relative.parent.as_posix()
+                files.append(
+                    {
+                        "path": "/files/"
+                        + urllib.parse.quote(relative.as_posix(), safe="/"),
+                        "name": child.name,
+                        "relative_path": relative.as_posix(),
+                        "directory": "" if parent == "." else parent,
+                        "size": stat.st_size,
+                        "modified": stat.st_mtime,
+                    }
+                )
+        files.sort(
+            key=lambda item: (
+                -float(item["modified"]),
+                str(item["relative_path"]).casefold(),
+            )
+        )
+        return files
+
+    def delete_download(self, stream_path: str) -> dict[str, object]:
+        if not isinstance(stream_path, str) or not stream_path.startswith("/files/"):
+            raise ValueError("Invalid file path")
+        root = self._download_root()
+        candidate = _resolve_download_path(root, stream_path.removeprefix("/files/"))
+        if candidate is None or not candidate.is_file():
+            raise FileNotFoundError("File not found")
+        try:
+            freed = candidate.stat().st_size
+        except OSError:
+            freed = 0
+        candidate.unlink()
+        parent = candidate.parent
+        while parent != root:
+            try:
+                parent.rmdir()
+            except OSError:
+                break
+            parent = parent.parent
+        return {"ok": True, "path": stream_path, "freed": freed}
+
 
 def _json_bytes(payload: object) -> bytes:
     return json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -269,6 +340,27 @@ def _json_bytes(payload: object) -> bytes:
 
 def _mime_type(path: Path) -> str:
     return MIME_TYPES.get(path.suffix.lower()) or mimetypes.guess_type(str(path))[0] or "application/octet-stream"
+
+
+def _resolve_download_path(root: Path, raw_path: str) -> Path | None:
+    try:
+        decoded = urllib.parse.unquote(raw_path, encoding="utf-8", errors="strict")
+    except UnicodeDecodeError:
+        return None
+    if not decoded or "\x00" in decoded or "\\" in decoded:
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in decoded):
+        return None
+    relative = Path(decoded)
+    if relative.is_absolute() or any(part in {"", ".", ".."} for part in relative.parts):
+        return None
+    try:
+        candidate = (root / relative).resolve()
+    except (OSError, RuntimeError):
+        return None
+    if candidate == root or root not in candidate.parents:
+        return None
+    return candidate
 
 
 def _parse_range(header: str, size: int) -> tuple[int, int]:
@@ -373,24 +465,8 @@ def create_handler(state: AppState):
 
         def _serve_download(self, raw_path: str, head: bool = False) -> None:
             root = state.config.download_dir.expanduser().resolve()
-            try:
-                decoded = urllib.parse.unquote(raw_path, encoding="utf-8", errors="strict")
-            except UnicodeDecodeError:
-                self._send_error_json("Not found", HTTPStatus.NOT_FOUND)
-                return
-            if not decoded or "\x00" in decoded or "\\" in decoded:
-                self._send_error_json("Not found", HTTPStatus.NOT_FOUND)
-                return
-            relative = Path(decoded)
-            if relative.is_absolute() or any(part in {"", ".", ".."} for part in relative.parts):
-                self._send_error_json("Not found", HTTPStatus.NOT_FOUND)
-                return
-            try:
-                candidate = (root / relative).resolve()
-            except (OSError, RuntimeError):
-                self._send_error_json("Not found", HTTPStatus.NOT_FOUND)
-                return
-            if (candidate != root and root not in candidate.parents) or not candidate.is_file():
+            candidate = _resolve_download_path(root, raw_path)
+            if candidate is None or not candidate.is_file():
                 self._send_error_json("Not found", HTTPStatus.NOT_FOUND)
                 return
             try:
@@ -520,6 +596,17 @@ def create_handler(state: AppState):
                     }
                 )
                 return
+            if path == "/api/files":
+                files = state.list_downloads()
+                self._send_json(
+                    {
+                        "files": files,
+                        "count": len(files),
+                        "total_size": sum(int(item["size"]) for item in files),
+                        "download_dir": str(state.config.download_dir.expanduser()),
+                    }
+                )
+                return
             if path.startswith("/files/"):
                 self._serve_download(path.removeprefix("/files/"))
                 return
@@ -531,6 +618,9 @@ def create_handler(state: AppState):
                 return
             if path == "/playlist":
                 self._send_file(STATIC_DIR / "playlist.html")
+                return
+            if path == "/downloads":
+                self._send_file(STATIC_DIR / "downloads.html")
                 return
             if path == "/favicon.svg":
                 self._send_file(STATIC_DIR / "favicon.svg", cache=True)
@@ -666,6 +756,20 @@ def create_handler(state: AppState):
             if path == "/api/downloads/clear":
                 state.downloads.clear_finished()
                 self._send_json({"ok": True})
+                return
+            if path == "/api/files/delete":
+                target = payload.get("path")
+                if not isinstance(target, str):
+                    self._send_error_json("Invalid file path", HTTPStatus.BAD_REQUEST)
+                    return
+                try:
+                    result = state.delete_download(target)
+                except FileNotFoundError:
+                    self._send_error_json("File not found", HTTPStatus.NOT_FOUND)
+                except (ValueError, OSError) as exc:
+                    self._send_error_json(str(exc), HTTPStatus.BAD_REQUEST)
+                else:
+                    self._send_json(result)
                 return
 
             match = JOB_PATH_RE.match(path)

@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Downloads · ytmpv</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/style.css?v=20261227-1">
+  <script src="/static/downloads.js?v=20261227-1" defer></script>
+</head>
+<body class="downloads-body">
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/" aria-label="ytmpv home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5L8 5.5Z"/></svg>
+        </span>
+        <span class="brand-name">ytmpv</span>
+      </a>
+      <div class="topbar-actions">
+        <a class="downloads-back" href="/">Back to feeds</a>
+        <button class="icon-button" id="refreshDownloadsBtn" type="button" title="Refresh downloads" aria-label="Refresh downloads">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.34 5.66M20 4v7h-7"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="downloads-main">
+    <header class="downloads-head">
+      <div>
+        <p class="downloads-kicker">Library</p>
+        <h1>Downloads</h1>
+        <p class="downloads-meta" id="downloadsMeta">Loading downloads…</p>
+      </div>
+    </header>
+    <div class="notice" id="downloadsNotice" hidden></div>
+    <div id="downloadsContent" aria-live="polite"></div>
+  </main>
+
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+</body>
+</html>

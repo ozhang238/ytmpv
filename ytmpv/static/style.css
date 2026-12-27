@@ -203,6 +203,7 @@ svg {
   color: var(--muted);
   background: rgba(255, 255, 255, 0.025);
   cursor: pointer;
+  text-decoration: none;
   transition: color 160ms ease, border-color 160ms ease, background 160ms ease;
 }
 
@@ -899,6 +900,7 @@ svg {
   cursor: pointer;
   font-size: 11.5px;
   font-weight: 550;
+  text-decoration: none;
 }
 
 .text-button:hover {
@@ -1046,6 +1048,7 @@ svg {
   cursor: pointer;
   font-size: 10.5px;
   font-weight: 570;
+  text-decoration: none;
 }
 
 .small-button:hover {
@@ -1475,4 +1478,39 @@ svg {
   .playlists-panel.is-collapsed .playlists-head h2{display:block;}
   .playlists-panel.is-collapsed .playlists-body{display:block;}
   .playlists-panel.is-collapsed .playlists-toggle svg{transform:rotate(-90deg);}
+}
+
+.downloads-body{min-height:100vh;}
+.downloads-back{
+  display:inline-flex;align-items:center;height:36px;padding:0 12px;
+  border:1px solid var(--border);border-radius:10px;
+  color:var(--muted);background:var(--surface);font-size:12px;font-weight:580;text-decoration:none;
+  transition:border-color 160ms ease,color 160ms ease,background 160ms ease;
+}
+.downloads-back:hover{border-color:var(--border-strong);color:var(--text);background:var(--surface-2);}
+.downloads-main{width:min(1100px,100%);margin:0 auto;padding:28px 22px 80px;}
+.downloads-head{margin-bottom:18px;}
+.downloads-kicker{margin:0 0 6px;color:var(--muted);font-size:11px;font-weight:650;letter-spacing:.08em;text-transform:uppercase;}
+.downloads-head h1{margin:0;font-size:clamp(22px,3vw,30px);line-height:1.2;letter-spacing:-.03em;}
+.downloads-meta{margin:6px 0 0;color:var(--faint);font-size:12px;}
+#downloadsContent{display:flex;flex-direction:column;gap:18px;}
+.download-group{display:flex;flex-direction:column;gap:8px;}
+.download-group-title{margin:0;color:var(--muted);font-size:12px;font-weight:650;letter-spacing:.02em;overflow-wrap:anywhere;}
+.download-list{display:flex;flex-direction:column;gap:8px;}
+.download-file{
+  display:flex;align-items:center;justify-content:space-between;gap:16px;
+  padding:13px 15px;border:1px solid var(--border);border-radius:12px;
+  background:rgba(18,21,27,.76);
+}
+.download-file:hover{border-color:var(--border-strong);}
+.download-file-main{min-width:0;flex:1;}
+.download-file-name{color:var(--text);font-size:13px;font-weight:600;line-height:1.35;overflow-wrap:anywhere;}
+.download-file-meta{margin-top:3px;color:var(--faint);font-size:11px;}
+.download-file-actions{display:flex;align-items:center;flex-wrap:wrap;gap:6px;flex:none;}
+.download-file-actions .small-button{height:32px;padding:0 11px;font-size:11px;}
+.download-file-actions .small-button.danger{color:#ffadb4;border-color:rgba(255,107,117,.25);}
+.download-file-actions .small-button.danger:hover{background:rgba(255,107,117,.12);border-color:rgba(255,107,117,.45);}
+@media (max-width: 700px){
+  .download-file{align-items:flex-start;flex-direction:column;}
+  .download-file-actions{width:100%;}
 }

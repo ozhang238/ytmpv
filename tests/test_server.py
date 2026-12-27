@@ -92,9 +92,20 @@ class ServerTests(unittest.TestCase):
         status, body = self.get("/")
         self.assertEqual(status, 200)
         self.assertIn(b"ytmpv", body)
+        self.assertIn(b"/downloads", body)
         self.assertIn(b"browserPlayer", body)
         self.assertNotIn(b"playAfterDownload", body)
         self.assertNotIn(b"openFolderBtn", body)
+
+    def test_downloads_page(self):
+        status, body = self.get("/downloads")
+        self.assertEqual(status, 200)
+        self.assertIn(b"downloads.js", body)
+        self.assertNotIn(b"Makio", body)
+        status, script = self.get("/static/downloads.js")
+        self.assertEqual(status, 200)
+        self.assertIn(b"/api/files", script)
+        self.assertIn(b"Delete", script)
 
     def test_status(self):
         status, body = self.get("/api/status")
@@ -281,6 +292,64 @@ class ServerTests(unittest.TestCase):
 
         status, headers, body = self.request(url, headers={"Range": "bytes=5-2"})
         self.assertEqual(status, 416)
+
+    def test_files_api_lists_downloads(self):
+        video = self.download_dir / "managed video.mkv"
+        video.write_bytes(b"video")
+        folder = self.download_dir / "Managed Playlist"
+        folder.mkdir()
+        track = folder / "track.mp3"
+        track.write_bytes(b"audio")
+        part = self.download_dir / "ignore.part"
+        part.write_bytes(b"part")
+        hidden = self.download_dir / ".hidden"
+        hidden.write_bytes(b"hidden")
+        self.addCleanup(folder.rmdir)
+        for path in (video, track, part, hidden):
+            self.addCleanup(path.unlink, missing_ok=True)
+
+        status, body = self.get("/api/files")
+        self.assertEqual(status, 200)
+        payload = json.loads(body)
+        self.assertEqual(payload["count"], len(payload["files"]))
+        by_path = {item["path"]: item for item in payload["files"]}
+        self.assertIn("/files/managed%20video.mkv", by_path)
+        self.assertIn("/files/Managed%20Playlist/track.mp3", by_path)
+        self.assertEqual(by_path["/files/Managed%20Playlist/track.mp3"]["directory"], "Managed Playlist")
+        self.assertEqual(by_path["/files/managed%20video.mkv"]["size"], 5)
+        self.assertNotIn("/files/ignore.part", by_path)
+        self.assertNotIn("/files/.hidden", by_path)
+
+    def test_delete_file_and_prune_empty_directory(self):
+        folder = self.download_dir / "Delete Playlist"
+        folder.mkdir()
+        clip = folder / "clip.mkv"
+        clip.write_bytes(b"data")
+        status, payload = self.post(
+            "/api/files/delete",
+            {"path": "/files/Delete%20Playlist/clip.mkv"},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["freed"], 4)
+        self.assertFalse(clip.exists())
+        self.assertFalse(folder.exists())
+
+    def test_delete_rejects_invalid_paths(self):
+        folder = self.download_dir / "keep"
+        folder.mkdir()
+        self.addCleanup(folder.rmdir)
+        status, payload = self.post("/api/files/delete", {"path": "bad"})
+        self.assertEqual(status, 400)
+        status, payload = self.post("/api/files/delete", {"path": "/files/keep"})
+        self.assertEqual(status, 404)
+        self.assertTrue(folder.exists())
+        status, payload = self.post(
+            "/api/files/delete",
+            {"path": "/files/%2e%2e/secret.txt"},
+        )
+        self.assertEqual(status, 404)
+        self.assertTrue(self.outside.exists())
 
     def test_file_serves_nested_audio(self):
         folder = self.download_dir / "A Playlist"
