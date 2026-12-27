@@ -99,7 +99,10 @@ function renderCards() {
     title.textContent = video.title;
     const ch = document.createElement("div");
     ch.className = "channel-row";
-    ch.innerHTML = `<span class="channel-name">${(video.channel||"YouTube").replace(/</g,"&lt;")}</span>`;
+    const chName = document.createElement("span");
+    chName.className = "channel-name";
+    chName.textContent = video.channel || "YouTube";
+    ch.append(chName);
     const meta = document.createElement("div");
     meta.className = "video-meta";
     const parts = [];

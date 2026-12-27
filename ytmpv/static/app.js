@@ -1152,7 +1152,7 @@ function createJob(job) {
     play.type = "button";
     play.className = "small-button";
     play.dataset.jobAction = "play";
-    play.append(icon("play"), document.createTextNode("Play on Makio"));
+    play.append(icon("play"), document.createTextNode("Play in mpv"));
     const copy = document.createElement("button");
     copy.type = "button";
     copy.className = "small-button";

@@ -2,7 +2,7 @@
 
 A small headless web app for browsing your personalized YouTube home, subscription, Watch Later, and Favorites feeds, downloading videos with `yt-dlp` on a server, and streaming finished files to a local `mpv` player over HTTP.
 
-It is designed for a home server (Asa) with a large media disk: ytmpv runs there with no display, audio device, browser, or MPV installation, stores downloads under `/media/Youtube`, and exposes finished files through a Range-capable `/files/...` endpoint. On the desktop (Makio), the UI stays in the browser and a small registered `ytmpv://` protocol handler launches local `mpv` with the server stream URL. No `/media` or NFS mount is required on the client.
+It is designed for a home server with a large media disk: ytmpv runs there with no display, audio device, browser, or MPV installation, stores downloads under `/media/Youtube`, and exposes finished files through a Range-capable `/files/...` endpoint. On the desktop, the UI stays in the browser and a small registered `ytmpv://` protocol handler launches local `mpv` with the server stream URL. No `/media` or NFS mount is required on the client.
 
 Everything is Python stdlib-only on the server; there is no account system, database, cloud service, or Python package dependency.
 
@@ -17,12 +17,12 @@ Everything is Python stdlib-only on the server; there is no account system, data
 - Finished downloads get stable stream paths based on their filename, not an ephemeral job ID, so links remain valid across server restarts.
 - File streaming at `/files/<url-encoded relative path>` with `GET` and `HEAD`, `Accept-Ranges: bytes`, `206 Partial Content`, `416 Range Not Satisfiable`, chunked transfer, and MIME types suitable for `mpv`.
 - Path confinement: only regular files inside the configured download directory are served; traversal and symlink escapes are rejected.
-- Main UI **Watch** opens YouTube's embedded player in the browser. Finished downloads have **Play on Makio** (launches `mpv` through the `ytmpv://` handler) and **Copy URL** controls.
+- Main UI **Watch** opens YouTube's embedded player in the browser. Finished downloads have **Play in mpv** (launches local `mpv` through the `ytmpv://` handler) and **Copy URL** controls.
 - No Node.js, no build step, and no Python third-party packages.
 
 ## Requirements
 
-Server (Asa):
+Server:
 
 - Python 3.10 or newer
 - [`yt-dlp`](https://github.com/yt-dlp/yt-dlp)
@@ -32,14 +32,14 @@ Server (Asa):
 
 The server does **not** need a display, audio device, browser, `xdg-open`, or `mpv`.
 
-Desktop client (Makio) for **Play on Makio**:
+Desktop client for **Play in mpv**:
 
 - `mpv`
 - The `ytmpv-player` protocol handler registered for `x-scheme-handler/ytmpv` (managed in `~/nixconf`)
 
 ## Cookies
 
-Authentication is cookie-file only. Export cookies on a machine where you are signed in to YouTube (for example Makio's Zen profile):
+Authentication is cookie-file only. Export cookies on a machine where you are signed in to YouTube (for example your Zen profile):
 
 ```sh
 yt-dlp \
@@ -57,7 +57,7 @@ Copy the resulting file to the server without adding it to Git or the Nix store,
 install -m 0600 /tmp/opencode/cookies.private.txt ~/.config/ytmpv/cookies.txt
 ```
 
-On Asa the systemd service runs as `ozhang` and reads `/home/ozhang/.config/ytmpv/cookies.txt`. Keep the file mode `0600`, and never commit it to `~/nixconf` or `~/Projects/ytmpv`.
+On the NixOS server the systemd service runs as `ozhang` and reads `/home/ozhang/.config/ytmpv/cookies.txt`. Keep the file mode `0600`, and never commit it to `~/nixconf` or `~/Projects/ytmpv`.
 
 The app resolves the cookie file in this order:
 
@@ -85,7 +85,7 @@ The bundled launcher works the same way:
 ./bin/ytmpv
 ```
 
-The server binds to `127.0.0.1:8765` by default. On Asa it is published privately through Tailscale Serve at `https://asa.tailf77a26.ts.net:8443`; the LAN/tailnet firewall does not expose the raw port.
+The server binds to `127.0.0.1:8765` by default. It can be published privately through Tailscale Serve over HTTPS (for example at `https://<server>.<tailnet>.ts.net:8443`); the LAN/tailnet firewall does not expose the raw port.
 
 ## Options
 
@@ -118,9 +118,9 @@ Examples:
 
 `GET` without a range returns `200 OK`. `HEAD` returns headers only. A valid single `Range` request returns `206 Partial Content`, `Content-Range`, and the requested bytes; unsatisfiable or malformed ranges return `416` with `Content-Range: bytes */<size>`. The endpoint validates the decoded path, resolves symlinks, and rejects anything outside the download directory.
 
-### Makio protocol handler
+### Protocol handler
 
-Clicking **Play on Makio** in the downloads drawer opens a custom URL like:
+Clicking **Play in mpv** in the downloads drawer opens a custom URL like:
 
 ```text
 ytmpv://play?path=%2Ffiles%2FMy%20Video%20%5Babc123%5D.mkv&title=My%20Video
@@ -131,7 +131,7 @@ The desktop handler is intentionally strict:
 - Only the `ytmpv` scheme and `play` host/action are accepted.
 - The `path` must be a relative path beginning with `/files/`, with no `..`, `.`, control characters, backslashes, or query/fragment injection.
 - The path segments are normalized and percent-encoded before building the stream URL.
-- The origin is fixed to the Asa Tailscale HTTPS origin (`https://asa.tailf77a26.ts.net:8443`); the handler never accepts arbitrary hosts, `file://` URLs, or local filesystem paths.
+- The origin is fixed to the server base URL configured in the handler (in the NixOS deployment, rendered at runtime to `/run/secrets/rendered/ytmpv-base-url`); the handler never accepts arbitrary hosts, `file://` URLs, or local filesystem paths.
 - The handler launches `mpv` detached with the validated HTTPS stream URL and title.
 
 **Copy URL** copies the absolute stream URL using `window.location.origin`, so it works whether the UI was opened through Tailscale HTTPS or another trusted origin.

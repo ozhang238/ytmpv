@@ -111,7 +111,8 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"loadFeed", body)
         self.assertIn(b"openBrowserPlayer", body)
-        self.assertIn(b"Play on Makio", body)
+        self.assertIn(b"Play in mpv", body)
+        self.assertNotIn(b"Makio", body)
         self.assertNotIn(b"/api/stream", body)
         self.assertNotIn(b"playAfterDownload", body)
 

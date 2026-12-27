@@ -584,14 +584,11 @@ class Ytdlp:
             if not isinstance(entry, dict):
                 continue
             pl_id = entry.get("id") or entry.get("playlist_id")
-            if not isinstance(pl_id, str) or not pl_id.startswith("PL") and not pl_id.startswith("UU") and "list=" in str(entry.get("url","")):
-                pass
-            if not isinstance(pl_id, str) or len(pl_id) < 10:
+            if not isinstance(pl_id, str) or not PLAYLIST_ID_RE.fullmatch(pl_id):
                 url = str(entry.get("url") or entry.get("webpage_url") or "")
                 m = re.search(r"[?&]list=([A-Za-z0-9_-]+)", url)
-                if m:
-                    pl_id = m.group(1)
-            if not isinstance(pl_id, str) or not pl_id:
+                pl_id = m.group(1) if m else ""
+            if not isinstance(pl_id, str) or not PLAYLIST_ID_RE.fullmatch(pl_id):
                 continue
             title = entry.get("title")
             if not isinstance(title, str) or not title.strip():
@@ -826,7 +823,15 @@ class Ytdlp:
             "download:%(progress)j",
         ]
         if not playlist:
-            command.extend(["--no-playlist"])
+            # Emit the final path after merge/postprocessing so the manager can
+            # record the exact output file. --print implies --quiet, so request
+            # progress explicitly to keep the JSON progress stream.
+            command.extend([
+                "--no-playlist",
+                "--progress",
+                "--print",
+                "after_move:__YTMPV_FILE__%(filepath)s",
+            ])
         if quality == "audio":
             command.extend(
                 [

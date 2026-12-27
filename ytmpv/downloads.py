@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import signal
 import subprocess
 import threading
 import time
@@ -68,6 +70,24 @@ class Job:
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
+
+
+def _signal_process_group(process: subprocess.Popen, sig: int) -> None:
+    """Signal the whole process group created with start_new_session=True."""
+    if process.poll() is not None:
+        return
+    try:
+        os.killpg(process.pid, sig)
+    except ProcessLookupError:
+        return
+    except OSError:
+        try:
+            if sig == signal.SIGKILL:
+                process.kill()
+            else:
+                process.terminate()
+        except OSError:
+            pass
 
 
 def parse_progress_line(line: str) -> dict[str, object] | None:
@@ -175,11 +195,8 @@ class DownloadManager:
         job = self.get(job_id)
         job.cancel_event.set()
         process = job.process
-        if process and process.poll() is None:
-            try:
-                process.terminate()
-            except OSError:
-                pass
+        if process:
+            _signal_process_group(process, signal.SIGTERM)
         job.updated_at = time.time()
         return job.to_dict()
 
@@ -212,7 +229,11 @@ class DownloadManager:
             self._update(job, status="cancelled")
             return
 
-        self.download_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            self.download_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self._update(job, status="failed", error=f"Could not create download directory: {exc}")
+            return
         try:
             if job.kind == "playlist":
                 command = self.ytdlp.download_playlist_command(
@@ -281,20 +302,13 @@ class DownloadManager:
 
             returncode = process.wait()
         except Exception as exc:
-            if process.poll() is None:
-                try:
-                    process.kill()
-                except OSError:
-                    pass
+            _signal_process_group(process, signal.SIGKILL)
             if not job.cancel_event.is_set():
                 self._update(job, status="failed", error=f"Download process failed: {exc}")
             return
         finally:
             if job.cancel_event.is_set() and process.poll() is None:
-                try:
-                    process.kill()
-                except OSError:
-                    pass
+                _signal_process_group(process, signal.SIGKILL)
 
         if job.cancel_event.is_set():
             self._update(job, status="cancelled", percent=0.0, speed=None, eta=None)
@@ -306,13 +320,21 @@ class DownloadManager:
             return
 
         final_path = None
-        if job.kind == "playlist":
-            final_path = None
-        else:
+        if job.kind != "playlist":
             if filepath and Path(filepath).is_file():
                 final_path = Path(filepath)
             else:
                 final_path = self._find_output(job.video_id)
+
+        if job.kind != "playlist" and final_path is None:
+            self._update(
+                job,
+                status="failed",
+                error="Download finished but the output file could not be located",
+                speed=None,
+                eta=None,
+            )
+            return
 
         self._update(
             job,
@@ -325,17 +347,25 @@ class DownloadManager:
 
     def _find_output(self, video_id: str) -> Path | None:
         try:
-            files = [
-                path
-                for path in self.download_dir.iterdir()
-                if path.is_file() and f"[{video_id}]" in path.name and not path.name.endswith(".part")
-            ]
+            root = self.download_dir.expanduser().resolve()
+            entries = list(root.iterdir())
         except OSError:
             return None
+        files: list[tuple[float, Path]] = []
+        for path in entries:
+            if f"[{video_id}]" not in path.name or path.name.endswith(".part"):
+                continue
+            try:
+                resolved = path.resolve()
+                if resolved.parent != root or not resolved.is_file():
+                    continue
+                files.append((resolved.stat().st_mtime, resolved))
+            except (OSError, RuntimeError):
+                continue
         if not files:
             return None
-        files.sort(key=lambda path: path.stat().st_mtime, reverse=True)
-        return files[0]
+        files.sort(key=lambda item: item[0], reverse=True)
+        return files[0][1]
 
     def shutdown(self) -> None:
         with self.lock:
@@ -343,10 +373,7 @@ class DownloadManager:
         for job in jobs:
             if job.process and job.process.poll() is None:
                 job.cancel_event.set()
-                try:
-                    job.process.terminate()
-                except OSError:
-                    pass
+                _signal_process_group(job.process, signal.SIGTERM)
         self.executor.shutdown(wait=False, cancel_futures=True)
 
 

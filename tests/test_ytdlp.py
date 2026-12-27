@@ -1,4 +1,5 @@
 import unittest
+from pathlib import Path
 
 from ytmpv.auth import AuthSource
 from ytmpv.ytdlp import (
@@ -105,6 +106,39 @@ class YtdlpTests(unittest.TestCase):
         self.assertEqual(format_selector("audio"), "bestaudio/best")
         with self.assertRaises(ValueError):
             format_selector("nope")
+
+    def test_download_command_emits_file_marker(self):
+        ytdlp = Ytdlp(binary="sh")
+        command = ytdlp.download_command("dQw4w9WgXcQ", "best", Path("/tmp"))
+        self.assertIn("--progress", command)
+        self.assertEqual(
+            command[command.index("--print") + 1],
+            "after_move:__YTMPV_FILE__%(filepath)s",
+        )
+        self.assertIn("--no-playlist", command)
+
+    def test_channel_playlists_validate_ids(self):
+        ytdlp = Ytdlp(binary="sh")
+
+        def fake_run(command, timeout, **kwargs):
+            return {
+                "channel": "Channel",
+                "entries": [
+                    {"id": "PLvalid_12345", "title": "Good", "playlist_count": 2},
+                    {
+                        "url": "https://www.youtube.com/playlist?list=PLfromurl_12345",
+                        "title": "From URL",
+                    },
+                    {"id": "short", "title": "Bad"},
+                ],
+            }
+
+        ytdlp._run_json = fake_run
+        result = ytdlp.fetch_channel_playlists("UChIs72whgZI9w6d6FhwGGHA")
+        self.assertEqual(
+            [playlist["id"] for playlist in result.playlists],
+            ["PLvalid_12345", "PLfromurl_12345"],
+        )
 
     def test_validate_video_id(self):
         self.assertEqual(validate_video_id("dQw4w9WgXcQ"), "dQw4w9WgXcQ")
