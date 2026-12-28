@@ -1535,6 +1535,8 @@ svg {
 .settings-help code{padding:1px 4px;border-radius:4px;color:#d8b6af;background:rgba(0,0,0,.28);font-family:ui-monospace,"SFMono-Regular",Consolas,monospace;}
 .settings-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;}
 .settings-actions input[type=file]{max-width:100%;color:var(--muted);font-size:12px;}
+.settings-select-label{display:inline-flex;align-items:center;gap:8px;color:var(--muted);font-size:12px;font-weight:600;}
+.settings-select-label select{height:32px;padding:0 9px;border:1px solid var(--border);border-radius:8px;color:var(--text);background:var(--bg-soft);}
 
 .admin-create-form{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto auto;gap:12px;align-items:end;}
 .admin-create-form label{display:flex;flex-direction:column;gap:6px;color:var(--muted);font-size:12px;font-weight:600;}

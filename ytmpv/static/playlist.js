@@ -143,7 +143,7 @@ function renderCards() {
       } else if (act === "comments") {
         const u = new URL("/comments", location.origin);
         u.searchParams.set("video_id", vid.id);
-        window.open(u.toString(), "_blank", "noopener,noreferrer");
+        window.location.assign(u.toString());
       }
     });
   });

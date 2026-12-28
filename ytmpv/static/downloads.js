@@ -10,6 +10,18 @@ const state = {
   loading: false,
 };
 
+function preferredPlayer() {
+  try {
+    return localStorage.getItem("ytmpv.player") === "vlc" ? "vlc" : "mpv";
+  } catch {
+    return "mpv";
+  }
+}
+
+function playerLabel() {
+  return preferredPlayer() === "vlc" ? "VLC" : "mpv";
+}
+
 const elements = {
   refreshBtn: $("#refreshDownloadsBtn"),
   meta: $("#downloadsMeta"),
@@ -112,6 +124,7 @@ function protocolPlayerUrl(file) {
   url.searchParams.set("path", file.stream_path || file.path);
   if (file.stream_token) url.searchParams.set("token", file.stream_token);
   if (file.name) url.searchParams.set("title", file.name);
+  url.searchParams.set("player", preferredPlayer());
   return url.toString();
 }
 
@@ -172,13 +185,14 @@ function createFileRow(file) {
   const play = document.createElement("button");
   play.type = "button";
   play.className = "small-button";
-  play.title = "Play in local mpv via the ytmpv:// handler";
+  const label = playerLabel();
+  play.title = `Play in local ${label} via the ytmpv:// handler`;
   const playIcon = icon("play");
   if (playIcon) play.append(playIcon);
-  play.append(document.createTextNode("Play in mpv"));
+  play.append(document.createTextNode(`Play in ${label}`));
   play.addEventListener("click", () => {
     launchProtocol(protocolPlayerUrl(file));
-    showToast(`Opening “${file.name}” in mpv`, "success");
+    showToast(`Opening “${file.name}” in ${label}`, "success");
   });
 
   const remove = document.createElement("button");

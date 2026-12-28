@@ -35,6 +35,20 @@
     <div class="notice" id="settingsNotice" hidden></div>
 
     <section class="settings-card">
+      <h2>Playback</h2>
+      <p class="settings-help">Choose which local player opens when you click a Play button. This preference is stored in this browser.</p>
+      <div class="settings-actions">
+        <label class="settings-select-label">
+          <span>Player</span>
+          <select id="playerSelect">
+            <option value="mpv">mpv</option>
+            <option value="vlc">VLC</option>
+          </select>
+        </label>
+      </div>
+    </section>
+
+    <section class="settings-card">
       <h2>YouTube cookies</h2>
       <p class="settings-status" id="cookieStatus">Checking cookie status…</p>
       <p class="settings-help">Upload a Netscape <code>cookies.txt</code> exported from a browser signed in to YouTube. The file is stored with mode 0600 and is used only for your account.</p>

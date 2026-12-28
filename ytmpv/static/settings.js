@@ -8,9 +8,29 @@ const elements = {
   uploadCookies: $("#uploadCookiesBtn"),
   removeCookies: $("#removeCookiesBtn"),
   adminCard: $("#adminCard"),
+  playerSelect: $("#playerSelect"),
   logout: $("#logoutBtn"),
   toasts: $("#toasts"),
 };
+
+function storedPlayer() {
+  try {
+    return localStorage.getItem("ytmpv.player") === "vlc" ? "vlc" : "mpv";
+  } catch {
+    return "mpv";
+  }
+}
+
+elements.playerSelect.value = storedPlayer();
+elements.playerSelect.addEventListener("change", () => {
+  const player = elements.playerSelect.value === "vlc" ? "vlc" : "mpv";
+  try {
+    localStorage.setItem("ytmpv.player", player);
+  } catch {
+    // Ignore browser storage failures; the page still works with the default.
+  }
+  showToast(`Player set to ${player === "vlc" ? "VLC" : "mpv"}`, "success");
+});
 
 function csrfToken() {
   const prefix = "ytmpv_csrf=";

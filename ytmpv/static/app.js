@@ -14,6 +14,7 @@ const STORAGE = {
   sort: "ytmpv.sort",
   group: "ytmpv.group",
   quality: "ytmpv.quality",
+  player: "ytmpv.player",
 };
 
 function stored(key, fallback) {
@@ -30,6 +31,14 @@ function store(key, value) {
   } catch {
     return;
   }
+}
+
+function preferredPlayer() {
+  return state.player === "vlc" ? "vlc" : "mpv";
+}
+
+function playerLabel() {
+  return preferredPlayer() === "vlc" ? "VLC" : "mpv";
 }
 
 const state = {
@@ -51,6 +60,7 @@ const state = {
   sort: stored(STORAGE.sort, "feed"),
   group: stored(STORAGE.group, "none"),
   quality: stored(STORAGE.quality, "best"),
+  player: stored(STORAGE.player, "mpv"),
   loading: false,
   loadingMore: false,
   feedRequest: 0,
@@ -949,7 +959,7 @@ function runSearch() {
 function openComments(video) {
   const url = new URL("/comments", window.location.origin);
   url.searchParams.set("video_id", video.id);
-  window.open(url.toString(), "_blank", "noopener,noreferrer");
+  window.location.assign(url.toString());
 }
 
 function openBrowserPlayer(video, trigger) {
@@ -1054,6 +1064,7 @@ function protocolPlayerUrl(job) {
   url.searchParams.set("path", job.stream_path);
   if (job.stream_token) url.searchParams.set("token", job.stream_token);
   if (job.title) url.searchParams.set("title", job.title);
+  url.searchParams.set("player", preferredPlayer());
   return url.toString();
 }
 
@@ -1168,7 +1179,7 @@ function createJob(job) {
     play.type = "button";
     play.className = "small-button";
     play.dataset.jobAction = "play";
-    play.append(icon("play"), document.createTextNode("Play in mpv"));
+    play.append(icon("play"), document.createTextNode(`Play in ${playerLabel()}`));
     const copy = document.createElement("button");
     copy.type = "button";
     copy.className = "small-button";
@@ -1228,7 +1239,7 @@ async function handleJobAction(jobId, action) {
         return;
       }
       launchProtocol(protocolPlayerUrl(job));
-      showToast(`Opening “${job.title}” in mpv`, "success");
+      showToast(`Opening “${job.title}” in ${playerLabel()}`, "success");
       return;
     }
     if (action === "copy") {

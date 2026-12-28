@@ -1,8 +1,8 @@
 # ytmpv
 
-A small headless web app for browsing your personalized YouTube home, subscription, Watch Later, and Favorites feeds, downloading videos with `yt-dlp` on a server, and streaming finished files to a local `mpv` player over HTTP.
+A small headless web app for browsing your personalized YouTube home, subscription, Watch Later, and Favorites feeds, downloading videos with `yt-dlp` on a server, and streaming finished files to a local player (`mpv` or VLC) over HTTP.
 
-It is designed for a household server with a large media disk: ytmpv runs there with no display, audio device, browser, or MPV installation, stores downloads per user, and exposes finished files through a Range-capable `/files/...` endpoint. On the desktop, the UI stays in the browser and a small registered `ytmpv://` protocol handler launches local `mpv` with a signed server stream URL. No `/media` or NFS mount is required on the client.
+It is designed for a household server with a large media disk: ytmpv runs there with no display, audio device, browser, or local player installation, stores downloads per user, and exposes finished files through a Range-capable `/files/...` endpoint. On the desktop, the UI stays in the browser and a small registered `ytmpv://` protocol handler launches local `mpv` or VLC with a signed server stream URL. No `/media` or NFS mount is required on the client.
 
 ## Features
 
@@ -11,11 +11,11 @@ It is designed for a household server with a large media disk: ytmpv runs there 
 - Personalized YouTube **Home**, **Subscriptions**, **Watch Later**, and **Favorites** feeds, plus channel uploads, channel playlists, playlist pages, search, and comments.
 - Download quality from best available down to 360p, or extract MP3 audio. Playlists download into their own folders.
 - Live download progress with speed, ETA, cancellation, and a downloads drawer.
-- Download management page at `/downloads` lists the current user's finished files (including playlist folders) with **Open**, **Play in mpv**, and **Delete** actions.
-- Settings page at `/settings` for uploading or removing the current user's YouTube cookies and signing out.
+- Download management page at `/downloads` lists the current user's finished files (including playlist folders) with **Open**, **Play in mpv/VLC**, and **Delete** actions.
+- Settings page at `/settings` for playback player preference, uploading or removing the current user's YouTube cookies, and signing out.
 - Admin user management page at `/admin/users` for admins to create users, reset passwords, and disable or enable accounts.
 - Finished downloads get stable stream paths based on their filename, not an ephemeral job ID, so links remain valid across server restarts.
-- Settings for sessions, feeds and caches are scoped per user. Signed stream URLs let external `mpv` fetch files without exposing the browser session.
+- Settings for sessions, feeds and caches are scoped per user. Signed stream URLs let external players (`mpv` or VLC) fetch files without exposing the browser session.
 - File streaming at `/files/<url-encoded relative path>` with `GET` and `HEAD`, `Accept-Ranges: bytes`, `206 Partial Content`, `416 Range Not Satisfiable`, chunked transfer, and MIME types suitable for `mpv`.
 - Path confinement: only regular files inside the current user's download directory are served; traversal and symlink escapes are rejected.
 - No Node.js, no build step, and no frontend framework.
@@ -34,9 +34,9 @@ Server:
 
 In the NixOS configuration these Python dependencies, `yt-dlp`, `ffmpeg`, and `deno` are packaged by the ytmpv module.
 
-Desktop client for **Play in mpv**:
+Desktop client for **Play in mpv/VLC**:
 
-- `mpv`
+- `mpv` or `vlc` (select the preferred player in Settings)
 - The `ytmpv-player` protocol handler registered for `x-scheme-handler/ytmpv` (managed in `~/nixconf`)
 - Optional: `ytmpv_sync` to read the local Zen/Firefox session and upload cookies (managed in `~/nixconf`)
 
@@ -192,10 +192,10 @@ File requests require either:
 
 ### Protocol handler
 
-Clicking **Play in mpv** in the downloads drawer or downloads page opens a custom URL like:
+Clicking **Play in mpv** or **Play in VLC** in the downloads drawer or downloads page opens a custom URL like:
 
 ```text
-ytmpv://play?path=%2Ffiles%2FMy%20Video%20%5Babc123%5D.mkv&token=...&title=My%20Video
+ytmpv://play?path=%2Ffiles%2FMy%20Video%20%5Babc123%5D.mkv&token=...&title=My%20Video&player=vlc
 ```
 
 The desktop handler is intentionally strict:
@@ -205,7 +205,7 @@ The desktop handler is intentionally strict:
 - The path segments are normalized and percent-encoded before building the stream URL.
 - The `token` is optional and allowed only as a base64url token.
 - The origin is fixed to the server base URL configured in the handler (in the NixOS deployment, rendered at runtime to `/run/secrets/rendered/ytmpv-base-url`); the handler never accepts arbitrary hosts, `file://` URLs, or local filesystem paths.
-- The handler launches `mpv` detached with the validated HTTPS stream URL and title.
+- The handler launches the selected player (`mpv` by default, or VLC when chosen in Settings) detached with the validated HTTPS stream URL and title.
 
 **Copy URL** copies an absolute signed stream URL using the current origin.
 
@@ -218,7 +218,7 @@ The desktop handler is intentionally strict:
 - Downloads run two workers at a time by default, with cancellation delivered to the whole `yt-dlp` process group.
 - Single-video jobs record the final file path emitted after merging; playlist downloads land in per-playlist folders.
 - The browser player uses YouTube's embedded player; **Watch** opens it. **Download** queues the video on the server.
-- There is no server-side MPV mode; the desktop protocol handler launches local `mpv` with a signed HTTPS URL.
+- There is no server-side player mode; the desktop protocol handler launches local `mpv` or VLC with a signed HTTPS URL.
 
 ## NixOS deployment in `~/nixconf`
 
@@ -226,7 +226,7 @@ The desktop handler is intentionally strict:
 - The service runs as the dedicated `ytmpv` system user. State lives in `/var/lib/ytmpv`; user files live under `/media/Youtube/users/<id>`.
 - `ytmpv_secret_key` is stored in `secrets/asa.yaml` and rendered to `/run/secrets/rendered/ytmpv.env`; it is never in the Nix store.
 - Tailscale Serve publishes the web UI over HTTPS on port `8443`.
-- `modules/features/desktop/ytmpv-client.nix` installs the `ytmpv-player` handler script, the `ytmpv_sync` cookie-sync helper, and the desktop entry, and registers `x-scheme-handler/ytmpv` via `xdg.mime`.
+- `modules/features/desktop/ytmpv-client.nix` installs the `ytmpv-player` handler script (bundling both `mpv` and VLC), the `ytmpv_sync` cookie-sync helper, and the desktop entry, and registers `x-scheme-handler/ytmpv` via `xdg.mime`.
 
 ### Migrating the old single-user deployment
 
