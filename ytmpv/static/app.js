@@ -33,8 +33,21 @@ function store(key, value) {
   }
 }
 
+function isAndroid() {
+  return /Android/i.test(navigator.userAgent);
+}
+
+function isIOS() {
+  return /iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+}
+
+function defaultPlayer() {
+  return isAndroid() || isIOS() ? "vlc" : "mpv";
+}
+
 function preferredPlayer() {
-  return state.player === "vlc" ? "vlc" : "mpv";
+  return state.player === "vlc" || state.player === "mpv" ? state.player : defaultPlayer();
 }
 
 function playerLabel() {
@@ -60,7 +73,7 @@ const state = {
   sort: stored(STORAGE.sort, "feed"),
   group: stored(STORAGE.group, "none"),
   quality: stored(STORAGE.quality, "best"),
-  player: stored(STORAGE.player, "mpv"),
+  player: stored(STORAGE.player, defaultPlayer()),
   loading: false,
   loadingMore: false,
   feedRequest: 0,
@@ -1068,6 +1081,25 @@ function protocolPlayerUrl(job) {
   return url.toString();
 }
 
+function vlcMobileUrl(streamUrl, filename = "") {
+  const url = new URL(streamUrl);
+  if (isIOS()) {
+    return `vlc-x-callback://x-callback-url/stream?url=${encodeURIComponent(url.toString())}`;
+  }
+  const ext = (String(filename).split(".").pop() || "").toLowerCase();
+  const audio = ["mp3", "m4a", "opus", "ogg", "flac", "wav"].includes(ext);
+  const type = audio ? "audio/*" : "video/*";
+  return `intent://${url.host}${url.pathname}${url.search}#Intent;scheme=${url.protocol.replace(":", "")};package=org.videolan.vlc;type=${type};S.browser_fallback_url=${encodeURIComponent(url.toString())};end`;
+}
+
+function playerLaunchUrl(job) {
+  if (preferredPlayer() === "vlc" && (isAndroid() || isIOS())) {
+    const stream = job.stream_url || job.stream_path;
+    if (stream) return vlcMobileUrl(absoluteStreamUrl(job), job.filename || job.title || "");
+  }
+  return protocolPlayerUrl(job);
+}
+
 async function copyText(text) {
   if (navigator.clipboard && window.isSecureContext) {
     await navigator.clipboard.writeText(text);
@@ -1238,7 +1270,7 @@ async function handleJobAction(jobId, action) {
         showToast("This download is not ready", "error");
         return;
       }
-      launchProtocol(protocolPlayerUrl(job));
+      launchProtocol(playerLaunchUrl(job));
       showToast(`Opening “${job.title}” in ${playerLabel()}`, "success");
       return;
     }

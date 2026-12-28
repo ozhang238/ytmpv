@@ -13,12 +13,20 @@ const elements = {
   toasts: $("#toasts"),
 };
 
+function defaultPlayer() {
+  const mobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  return mobile ? "vlc" : "mpv";
+}
+
 function storedPlayer() {
   try {
-    return localStorage.getItem("ytmpv.player") === "vlc" ? "vlc" : "mpv";
+    const saved = localStorage.getItem("ytmpv.player");
+    if (saved === "vlc" || saved === "mpv") return saved;
   } catch {
-    return "mpv";
+    // Ignore storage access errors and use the platform default.
   }
+  return defaultPlayer();
 }
 
 elements.playerSelect.value = storedPlayer();

@@ -12,7 +12,8 @@ It is designed for a household server with a large media disk: ytmpv runs there 
 - Download quality from best available down to 360p, or extract MP3 audio. Playlists download into their own folders.
 - Live download progress with speed, ETA, cancellation, and a downloads drawer.
 - Download management page at `/downloads` lists the current user's finished files (including playlist folders) with **Open**, **Play in mpv/VLC**, and **Delete** actions.
-- Settings page at `/settings` for playback player preference, uploading or removing the current user's YouTube cookies, and signing out.
+- Settings page at `/settings` for playback player preference (`mpv` or VLC), uploading or removing the current user's YouTube cookies, and signing out.
+- Mobile VLC support: on iOS/Android the preferred player defaults to VLC; Play uses the VLC x-callback URL on iOS and an Android `intent://` URL for VLC. Mobile devices must be connected to the tailnet.
 - Admin user management page at `/admin/users` for admins to create users, reset passwords, and disable or enable accounts.
 - Finished downloads get stable stream paths based on their filename, not an ephemeral job ID, so links remain valid across server restarts.
 - Settings for sessions, feeds and caches are scoped per user. Signed stream URLs let external players (`mpv` or VLC) fetch files without exposing the browser session.
@@ -206,6 +207,7 @@ The desktop handler is intentionally strict:
 - The `token` is optional and allowed only as a base64url token.
 - The origin is fixed to the server base URL configured in the handler (in the NixOS deployment, rendered at runtime to `/run/secrets/rendered/ytmpv-base-url`); the handler never accepts arbitrary hosts, `file://` URLs, or local filesystem paths.
 - The handler launches the selected player (`mpv` by default, or VLC when chosen in Settings) detached with the validated HTTPS stream URL and title.
+- On mobile browsers, the Play button bypasses the desktop `ytmpv://` handler: iOS uses `vlc-x-callback://x-callback-url/stream?url=...` and Android uses `intent://...package=org.videolan.vlc;...`. VLC must be installed on the phone, and the phone must be on the tailnet; Android includes a browser fallback for when VLC is unavailable.
 
 **Copy URL** copies an absolute signed stream URL using the current origin.
 

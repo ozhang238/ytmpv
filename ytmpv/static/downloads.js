@@ -10,12 +10,27 @@ const state = {
   loading: false,
 };
 
+function isAndroid() {
+  return /Android/i.test(navigator.userAgent);
+}
+
+function isIOS() {
+  return /iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+}
+
+function defaultPlayer() {
+  return isAndroid() || isIOS() ? "vlc" : "mpv";
+}
+
 function preferredPlayer() {
   try {
-    return localStorage.getItem("ytmpv.player") === "vlc" ? "vlc" : "mpv";
+    const saved = localStorage.getItem("ytmpv.player");
+    if (saved === "vlc" || saved === "mpv") return saved;
   } catch {
-    return "mpv";
+    // Ignore storage access errors and use the platform default.
   }
+  return defaultPlayer();
 }
 
 function playerLabel() {
@@ -128,6 +143,30 @@ function protocolPlayerUrl(file) {
   return url.toString();
 }
 
+function absoluteStreamUrl(file) {
+  const stream = file.stream_url || file.path;
+  return new URL(stream, window.location.origin).toString();
+}
+
+function vlcMobileUrl(streamUrl, filename = "") {
+  const url = new URL(streamUrl);
+  if (isIOS()) {
+    return `vlc-x-callback://x-callback-url/stream?url=${encodeURIComponent(url.toString())}`;
+  }
+  const ext = (String(filename).split(".").pop() || "").toLowerCase();
+  const audio = ["mp3", "m4a", "opus", "ogg", "flac", "wav"].includes(ext);
+  const type = audio ? "audio/*" : "video/*";
+  return `intent://${url.host}${url.pathname}${url.search}#Intent;scheme=${url.protocol.replace(":", "")};package=org.videolan.vlc;type=${type};S.browser_fallback_url=${encodeURIComponent(url.toString())};end`;
+}
+
+function playerLaunchUrl(file) {
+  if (preferredPlayer() === "vlc" && (isAndroid() || isIOS())) {
+    const stream = file.stream_url || file.path;
+    if (stream) return vlcMobileUrl(absoluteStreamUrl(file), file.name || "");
+  }
+  return protocolPlayerUrl(file);
+}
+
 function launchProtocol(url) {
   const link = document.createElement("a");
   link.href = url;
@@ -191,7 +230,7 @@ function createFileRow(file) {
   if (playIcon) play.append(playIcon);
   play.append(document.createTextNode(`Play in ${label}`));
   play.addEventListener("click", () => {
-    launchProtocol(protocolPlayerUrl(file));
+    launchProtocol(playerLaunchUrl(file));
     showToast(`Opening “${file.name}” in ${label}`, "success");
   });
 
