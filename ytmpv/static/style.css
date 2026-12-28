@@ -1262,9 +1262,16 @@ svg {
 }
 
 @media (max-width: 800px) {
+  .topbar {
+    height: auto;
+  }
+
   .topbar-inner {
-    gap: 14px;
-    padding: 0 18px;
+    min-height: 60px;
+    height: auto;
+    padding: 9px 13px;
+    flex-wrap: wrap;
+    gap: 8px 10px;
   }
 
   .brand-name {
@@ -1280,8 +1287,31 @@ svg {
     margin-bottom: 16px;
   }
 
+  .topbar-actions {
+    gap: 6px;
+  }
+
+  .auth-badge {
+    display: none;
+  }
+
   .feed-tabs {
-    margin-right: auto;
+    order: 3;
+    flex: 1 0 100%;
+    width: 100%;
+    margin-right: 0;
+    overflow-x: auto;
+    justify-content: flex-start;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .feed-tabs::-webkit-scrollbar {
+    display: none;
+  }
+
+  .feed-tab {
+    flex: 0 0 auto;
   }
 
   .downloads-button span:not(.job-count) {
@@ -1314,8 +1344,8 @@ svg {
 
 @media (max-width: 540px) {
   .topbar-inner {
-    padding: 0 13px;
-    gap: 9px;
+    padding: 8px 10px;
+    gap: 7px 8px;
   }
 
   .feed-tab {
