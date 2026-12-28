@@ -29,6 +29,7 @@ from .auth import (
     create_session,
     delete_cookie_file,
     delete_session,
+    ensure_default_admin,
     hash_password,
     lookup_session,
     user_auth,
@@ -643,6 +644,7 @@ def create_app(config: AppConfig, db: Database | None = None) -> tuple[Flask, Ap
     if not config.secret_key:
         raise ValueError("A non-empty secret_key is required")
     database = db or Database(config.data_dir / "ytmpv.sqlite")
+    ensure_default_admin(database)
     state = AppState(config, database)
     state.app = None  # set below; helps tests access the Flask app
     app = Flask(__name__, static_folder=None)

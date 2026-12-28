@@ -77,6 +77,8 @@ SESSION_TTL = 30 * 24 * 3600
 MAX_COOKIE_FILE_BYTES = 2_000_000
 USERNAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 MIN_PASSWORD_LENGTH = 8
+DEFAULT_ADMIN_USERNAME = "admin"
+DEFAULT_ADMIN_PASSWORD = "admin"
 
 _hasher = PasswordHasher()
 
@@ -154,6 +156,19 @@ def delete_session(db: Database, token: str) -> None:
         return
     with db.transaction() as conn:
         conn.execute("DELETE FROM sessions WHERE token_hash = ?", (hash_token(token),))
+
+
+def ensure_default_admin(db: Database) -> bool:
+    """Seed admin/admin on a brand-new database; never touch existing user tables."""
+    with db.transaction() as conn:
+        count = conn.execute("SELECT COUNT(*) AS count FROM users").fetchone()["count"]
+        if int(count) != 0:
+            return False
+        conn.execute(
+            "INSERT INTO users (username, password_hash, is_admin, created_at) VALUES (?, ?, 1, ?)",
+            (DEFAULT_ADMIN_USERNAME, hash_password(DEFAULT_ADMIN_PASSWORD), time.time()),
+        )
+    return True
 
 
 def user_cookie_path(data_dir: Path, user_id: int) -> Path:

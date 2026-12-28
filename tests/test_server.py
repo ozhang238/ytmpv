@@ -12,7 +12,7 @@ from pathlib import Path
 from ytmpv.auth import hash_password, user_cookie_path
 from ytmpv.db import Database
 from ytmpv.downloads import Job, user_download_root
-from ytmpv.server import AppConfig, _prune_cache, build_server, sign_stream_token
+from ytmpv.server import AppConfig, _prune_cache, build_server, create_app, sign_stream_token
 from ytmpv.ytdlp import CommentResult, FeedResult, SubscriptionResult
 
 
@@ -316,6 +316,40 @@ class ServerTests(unittest.TestCase):
             self.get("/api/me", opener=opener)
         self.assertEqual(context.exception.code, 401)
         context.exception.close()
+
+    def test_default_admin_seeded_only_on_empty_database(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            download_dir = root / "downloads"
+            download_dir.mkdir()
+            db = Database(data_dir / "ytmpv.sqlite")
+            config = AppConfig(
+                host="127.0.0.1",
+                port=0,
+                download_dir=download_dir,
+                data_dir=data_dir,
+                ytdlp_bin="/bin/true",
+                secret_key="test-secret-key",
+                cookie_secure=False,
+            )
+            app, _state = create_app(config, db)
+            client = app.test_client()
+            response = client.post(
+                "/api/auth/login",
+                json={"username": "admin", "password": "admin"},
+            )
+            self.assertEqual(response.status_code, 200)
+            with db.connection() as conn:
+                users = conn.execute("SELECT username, is_admin FROM users").fetchall()
+            self.assertEqual(len(users), 1)
+            self.assertEqual(users[0]["username"], "admin")
+            self.assertTrue(users[0]["is_admin"])
+            # Starting another app against the same DB must not add a duplicate.
+            create_app(config, db)
+            with db.connection() as conn:
+                count = conn.execute("SELECT COUNT(*) AS count FROM users").fetchone()["count"]
+            self.assertEqual(count, 1)
 
     def test_missing_csrf_rejected(self):
         request = urllib.request.Request(

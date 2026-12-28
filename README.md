@@ -41,10 +41,12 @@ Desktop client for **Play in mpv**:
 
 ## Run locally
 
-Create an admin account first. Passwords must be at least 8 characters. The CLI reads the password from the terminal or from stdin with `--password-stdin`:
+On a brand-new data directory the server seeds a default admin account with username `admin` and password `admin`. Change that password immediately after first login (Settings or `user set-password`). The default is only created when the `users` table is empty; it never overwrites or recreates existing accounts.
+
+Additional accounts can be created from the admin UI or with the CLI. Passwords must be at least 8 characters; the CLI reads the password from the terminal or from stdin with `--password-stdin`:
 
 ```sh
-python3 -m ytmpv user add admin --admin --data-dir ./data --download-dir ./media
+python3 -m ytmpv user add alice --data-dir ./data --download-dir ./media
 ```
 
 Start the web server and the download worker as separate processes:
@@ -209,17 +211,22 @@ The desktop handler is intentionally strict:
 
 ### Migrating the old single-user deployment
 
-Before first activation, create the admin user, move old downloads into that user's directory, and import the existing cookie file. Run these as root on Asa after `ytmpv` services are installed, or adapt paths as needed:
+After the new services have started once on an empty database, the default `admin` / `admin` account exists as user ID 1. Migrate old downloads into that admin user's directory and import the existing cookie file. Run these as root on Asa, or adapt paths as needed:
 
 ```sh
 sudo install -d -o ytmpv -g ytmpv -m 0700 /var/lib/ytmpv /media/Youtube/users/1
-sudo -u ytmpv ytmpv user add admin --admin --data-dir /var/lib/ytmpv
+# First start creates admin (id 1) with default password admin; optionally change it now:
+sudo -u ytmpv ytmpv user set-password admin --data-dir /var/lib/ytmpv
 # Move existing downloads (everything except the new users/ directory):
 sudo find /media/Youtube -mindepth 1 -maxdepth 1 ! -name users -exec mv {} /media/Youtube/users/1/ \;
 sudo chown -R ytmpv:ytmpv /media/Youtube/users/1
 # Import the old cookie file, or upload it in Settings after signing in:
 sudo -u ytmpv ytmpv user import-cookies admin /path/to/cookies.txt --data-dir /var/lib/ytmpv
 ```
+
+If the database already has users, no default admin is created. Run `sudo -u ytmpv ytmpv user add USERNAME --admin --data-dir /var/lib/ytmpv` to create one explicitly.
+
+Account management is available at `/admin/users` after signing in as an admin. `admin` / `admin` is a first-boot default only; change it immediately.
 
 The old `ytmpv_sync.sh` SSH cookie-copy helper has been removed in favor of per-user cookie uploads.
 
