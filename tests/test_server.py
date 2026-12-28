@@ -1,15 +1,18 @@
+import http.cookiejar
 import json
 import tempfile
 import threading
 import time
+import types
 import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
 
-from ytmpv.auth import AuthSource
-from ytmpv.downloads import Job
-from ytmpv.server import AppConfig, _prune_cache, build_server
+from ytmpv.auth import hash_password, user_cookie_path
+from ytmpv.db import Database
+from ytmpv.downloads import Job, user_download_root
+from ytmpv.server import AppConfig, _prune_cache, build_server, sign_stream_token
 from ytmpv.ytdlp import CommentResult, FeedResult, SubscriptionResult
 
 
@@ -20,40 +23,92 @@ class ServerTests(unittest.TestCase):
         cls.root = Path(cls.tmp.name)
         cls.download_dir = cls.root / "downloads"
         cls.download_dir.mkdir()
+        cls.data_dir = cls.root / "data"
+        cls.data_dir.mkdir()
         cls.outside = cls.root / "secret.txt"
         cls.outside.write_bytes(b"secret")
+        cls.db = Database(cls.data_dir / "ytmpv.sqlite")
+        now = time.time()
+        with cls.db.transaction() as conn:
+            conn.execute(
+                "INSERT INTO users (id, username, password_hash, is_admin, created_at) VALUES (?, ?, ?, ?, ?)",
+                (1, "admin", hash_password("secret"), 1, now),
+            )
+            conn.execute(
+                "INSERT INTO users (id, username, password_hash, is_admin, created_at) VALUES (?, ?, ?, ?, ?)",
+                (2, "bob", hash_password("secret"), 0, now),
+            )
+        cls.user_id = 1
+        cls.other_user_id = 2
+        cls.user_root = user_download_root(cls.download_dir, cls.user_id)
+        cls.other_root = user_download_root(cls.download_dir, cls.other_user_id)
+        cls.user_root.mkdir(parents=True)
+        cls.other_root.mkdir(parents=True)
+
         config = AppConfig(
-            host="0.0.0.0",
+            host="127.0.0.1",
             port=0,
             download_dir=cls.download_dir,
+            data_dir=cls.data_dir,
             ytdlp_bin="/bin/true",
+            secret_key="test-secret-key",
+            cookie_secure=False,
         )
-        cls.server, cls.state = build_server(
-            config, AuthSource("cookies", "/tmp/cookies.txt", "Cookie file · cookies.txt")
-        )
+        cls.server, cls.state = build_server(config, cls.db)
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
         host, port = cls.server.server_address[:2]
         cls.base = f"http://{host}:{port}"
+        cls.jar = http.cookiejar.CookieJar()
+        cls.opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(cls.jar)
+        )
+        cls._login("admin", "secret", cls.opener)
+
+    @classmethod
+    def _login(cls, username, password, opener):
+        request = urllib.request.Request(
+            cls.base + "/api/auth/login",
+            data=json.dumps({"username": username, "password": password}).encode("utf-8"),
+            method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        with opener.open(request, timeout=5) as response:
+            return response.status, json.load(response)
+
+    @classmethod
+    def login_as(cls, username, password="secret"):
+        jar = http.cookiejar.CookieJar()
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+        cls._login(username, password, opener)
+        return opener, jar
 
     @classmethod
     def tearDownClass(cls):
         cls.server.shutdown()
         cls.server.server_close()
-        cls.state.downloads.shutdown()
         cls.thread.join(timeout=3)
         cls.tmp.cleanup()
 
-    def get(self, path):
-        with urllib.request.urlopen(self.base + path, timeout=5) as response:
+    def csrf(self, jar=None):
+        jar = jar or self.jar
+        for cookie in jar:
+            if cookie.name == "ytmpv_csrf":
+                return cookie.value
+        return ""
+
+    def get(self, path, opener=None):
+        opener = opener or self.opener
+        with opener.open(self.base + path, timeout=5) as response:
             return response.status, response.read()
 
-    def request(self, path, method="GET", headers=None):
+    def request(self, path, method="GET", headers=None, opener=None):
+        opener = opener or self.opener
         request = urllib.request.Request(
             self.base + path, method=method, headers=headers or {}
         )
         try:
-            with urllib.request.urlopen(request, timeout=5) as response:
+            with opener.open(request, timeout=5) as response:
                 return response.status, dict(response.headers), response.read()
         except urllib.error.HTTPError as error:
             try:
@@ -61,21 +116,35 @@ class ServerTests(unittest.TestCase):
             finally:
                 error.close()
 
-    def post(self, path, payload):
+    def post(self, path, payload, headers=None, opener=None, jar=None):
+        request_headers = {"Content-Type": "application/json"}
+        token = self.csrf(jar)
+        if token:
+            request_headers["X-CSRF-Token"] = token
+        if headers:
+            request_headers.update(headers)
         request = urllib.request.Request(
             self.base + path,
             data=json.dumps(payload).encode("utf-8"),
             method="POST",
-            headers={"Content-Type": "application/json"},
+            headers=request_headers,
         )
+        opener = opener or self.opener
         try:
-            with urllib.request.urlopen(request, timeout=5) as response:
+            with opener.open(request, timeout=5) as response:
                 return response.status, json.load(response)
         except urllib.error.HTTPError as error:
             try:
                 return error.code, json.load(error)
             finally:
                 error.close()
+
+    def use_fake_ytdlp(self, **methods):
+        fake = types.SimpleNamespace(**methods)
+        original = self.state.ytdlp_for_user
+        self.state.ytdlp_for_user = lambda user_id: fake
+        self.addCleanup(setattr, self.state, "ytdlp_for_user", original)
+        return fake
 
     def test_cache_prunes_expired_and_oldest_entries(self):
         now = time.time()
@@ -93,6 +162,7 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"ytmpv", body)
         self.assertIn(b"/downloads", body)
+        self.assertIn(b"/settings", body)
         self.assertIn(b"browserPlayer", body)
         self.assertNotIn(b"playAfterDownload", body)
         self.assertNotIn(b"openFolderBtn", body)
@@ -107,15 +177,96 @@ class ServerTests(unittest.TestCase):
         self.assertIn(b"/api/files", script)
         self.assertIn(b"Delete", script)
 
+    def test_login_and_settings_pages(self):
+        status, body = self.get("/login", opener=urllib.request.build_opener())
+        self.assertEqual(status, 200)
+        self.assertIn(b"loginForm", body)
+        status, body = self.get("/settings")
+        self.assertEqual(status, 200)
+        self.assertIn(b"settings.js", body)
+
     def test_status(self):
         status, body = self.get("/api/status")
         self.assertEqual(status, 200)
         payload = json.loads(body)
         self.assertEqual(payload["name"], "ytmpv")
-        self.assertTrue(payload["auth"]["configured"])
+        self.assertEqual(payload["user"]["username"], "admin")
         self.assertNotIn("mpv", payload)
-        self.assertEqual(payload["download_dir"], str(self.download_dir))
+        self.assertNotIn("download_dir", payload)
         self.assertEqual(len(payload["qualities"]), 8)
+
+    def test_unauthenticated_requests(self):
+        opener = urllib.request.build_opener()
+        request = urllib.request.Request(self.base + "/api/status")
+        with self.assertRaises(urllib.error.HTTPError) as context:
+            opener.open(request, timeout=5)
+        self.assertEqual(context.exception.code, 401)
+        context.exception.close()
+        request = urllib.request.Request(self.base + "/")
+        with opener.open(request, timeout=5) as response:
+            self.assertEqual(response.status, 200)
+            self.assertIn(b"loginForm", response.read())
+
+    def test_login_failure_and_logout(self):
+        opener = urllib.request.build_opener()
+        with self.assertRaises(urllib.error.HTTPError) as context:
+            self._login("admin", "wrong", opener)
+        self.assertEqual(context.exception.code, 401)
+        context.exception.close()
+
+        opener, jar = self.login_as("bob")
+        status, body = self.get("/api/me", opener=opener)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["user"]["username"], "bob")
+        request = urllib.request.Request(
+            self.base + "/api/auth/logout",
+            data=b"{}",
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "X-CSRF-Token": self.csrf(jar),
+            },
+        )
+        with opener.open(request, timeout=5) as response:
+            self.assertEqual(response.status, 200)
+        with self.assertRaises(urllib.error.HTTPError) as context:
+            self.get("/api/me", opener=opener)
+        self.assertEqual(context.exception.code, 401)
+        context.exception.close()
+
+    def test_missing_csrf_rejected(self):
+        request = urllib.request.Request(
+            self.base + "/api/downloads/clear",
+            data=b"{}",
+            method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        with self.assertRaises(urllib.error.HTTPError) as context:
+            self.opener.open(request, timeout=5)
+        self.assertEqual(context.exception.code, 403)
+        context.exception.close()
+
+    def test_cookie_upload_and_remove(self):
+        cookie_text = (
+            "# Netscape HTTP Cookie File\n"
+            ".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc123\n"
+        )
+        status, payload = self.post("/api/me/cookies", {"cookies": cookie_text})
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["auth"]["configured"])
+        self.assertTrue(user_cookie_path(self.data_dir, self.user_id).is_file())
+        status, payload = self.post("/api/me/cookies", {"cookies": "not a cookie file"})
+        self.assertEqual(status, 400)
+        request = urllib.request.Request(
+            self.base + "/api/me/cookies",
+            method="DELETE",
+            headers={"X-CSRF-Token": self.csrf()},
+        )
+        with self.opener.open(request, timeout=5) as response:
+            self.assertEqual(response.status, 200)
+            payload = json.load(response)
+        self.assertFalse(payload["auth"]["configured"])
+        self.addCleanup(user_cookie_path(self.data_dir, self.user_id).unlink, missing_ok=True)
 
     def test_static_asset(self):
         status, body = self.get("/static/app.js")
@@ -145,14 +296,13 @@ class ServerTests(unittest.TestCase):
         self.assertNotIn(b"Open on YouTube", body)
 
     def test_security_headers_allow_youtube_embed(self):
-        with urllib.request.urlopen(
+        with self.opener.open(
             f"{self.base}/comments?video_id=uPOLtwCXjpc", timeout=5
         ) as response:
             csp = response.headers["Content-Security-Policy"]
         self.assertIn("frame-src https://www.youtube.com", csp)
 
     def test_comments_api(self):
-        original = self.state.ytdlp.fetch_comments
         calls = []
 
         def fake_fetch_comments(video_id, limit):
@@ -176,8 +326,7 @@ class ServerTests(unittest.TestCase):
                 has_more=True,
             )
 
-        self.state.ytdlp.fetch_comments = fake_fetch_comments
-        self.addCleanup(setattr, self.state.ytdlp, "fetch_comments", original)
+        self.use_fake_ytdlp(fetch_comments=fake_fetch_comments)
         status, body = self.get("/api/comments?video_id=uPOLtwCXjpc&limit=10&refresh=1")
         self.assertEqual(status, 200)
         payload = json.loads(body)
@@ -190,7 +339,6 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(payload["next_limit"], 20)
 
     def test_comments_api_defaults_to_300(self):
-        original = self.state.ytdlp.fetch_comments
         calls = []
 
         def fake_fetch_comments(video_id, limit):
@@ -206,8 +354,7 @@ class ServerTests(unittest.TestCase):
                 limit=limit,
             )
 
-        self.state.ytdlp.fetch_comments = fake_fetch_comments
-        self.addCleanup(setattr, self.state.ytdlp, "fetch_comments", original)
+        self.use_fake_ytdlp(fetch_comments=fake_fetch_comments)
         status, body = self.get("/api/comments?video_id=uPOLtwCXjpc&refresh=1")
         self.assertEqual(status, 200)
         self.assertEqual(calls, [("uPOLtwCXjpc", 300)])
@@ -228,34 +375,41 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(status, 404)
 
     def test_completed_job_has_stable_stream_path(self):
-        clip = self.download_dir / "Some Video [abc].mkv"
+        clip = self.user_root / "Some Video [abc].mkv"
         clip.write_bytes(b"test")
+        self.addCleanup(clip.unlink, missing_ok=True)
         job = Job(
             id="abc123",
+            user_id=self.user_id,
             video_id="uPOLtwCXjpc",
             title="Test",
             channel="Channel",
             thumbnail="",
             quality="360",
             status="completed",
-            filename=str(clip),
-            download_dir=self.download_dir,
+            filename="Some Video [abc].mkv",
+            created_at=time.time(),
+            updated_at=time.time(),
         )
-        self.state.downloads.jobs[job.id] = job
-        self.addCleanup(self.state.downloads.jobs.pop, job.id, None)
-        self.assertEqual(
-            job.to_dict()["stream_path"],
-            "/files/Some%20Video%20%5Babc%5D.mkv",
-        )
+        self.state.downloads._insert(job)
+        self.addCleanup(self._delete_job, job.id)
         status, body = self.get("/api/jobs")
         self.assertEqual(status, 200)
         jobs = json.loads(body)["jobs"]
         saved = next(item for item in jobs if item["id"] == job.id)
         self.assertEqual(saved["stream_path"], "/files/Some%20Video%20%5Babc%5D.mkv")
+        self.assertTrue(saved["stream_token"])
+        with urllib.request.urlopen(self.base + saved["stream_url"], timeout=5) as response:
+            self.assertEqual(response.read(), b"test")
+
+    def _delete_job(self, job_id):
+        with self.db.transaction() as conn:
+            conn.execute("DELETE FROM download_jobs WHERE id = ?", (job_id,))
 
     def test_file_full_head_and_ranges(self):
-        clip = self.download_dir / "stream test.mkv"
+        clip = self.user_root / "stream test.mkv"
         clip.write_bytes(b"0123456789")
+        self.addCleanup(clip.unlink, missing_ok=True)
         url = "/files/stream%20test.mkv"
 
         status, headers, body = self.request(url)
@@ -294,15 +448,15 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(status, 416)
 
     def test_files_api_lists_downloads(self):
-        video = self.download_dir / "managed video.mkv"
+        video = self.user_root / "managed video.mkv"
         video.write_bytes(b"video")
-        folder = self.download_dir / "Managed Playlist"
+        folder = self.user_root / "Managed Playlist"
         folder.mkdir()
         track = folder / "track.mp3"
         track.write_bytes(b"audio")
-        part = self.download_dir / "ignore.part"
+        part = self.user_root / "ignore.part"
         part.write_bytes(b"part")
-        hidden = self.download_dir / ".hidden"
+        hidden = self.user_root / ".hidden"
         hidden.write_bytes(b"hidden")
         self.addCleanup(folder.rmdir)
         for path in (video, track, part, hidden):
@@ -315,13 +469,16 @@ class ServerTests(unittest.TestCase):
         by_path = {item["path"]: item for item in payload["files"]}
         self.assertIn("/files/managed%20video.mkv", by_path)
         self.assertIn("/files/Managed%20Playlist/track.mp3", by_path)
-        self.assertEqual(by_path["/files/Managed%20Playlist/track.mp3"]["directory"], "Managed Playlist")
+        self.assertEqual(
+            by_path["/files/Managed%20Playlist/track.mp3"]["directory"],
+            "Managed Playlist",
+        )
         self.assertEqual(by_path["/files/managed%20video.mkv"]["size"], 5)
         self.assertNotIn("/files/ignore.part", by_path)
         self.assertNotIn("/files/.hidden", by_path)
 
     def test_delete_file_and_prune_empty_directory(self):
-        folder = self.download_dir / "Delete Playlist"
+        folder = self.user_root / "Delete Playlist"
         folder.mkdir()
         clip = folder / "clip.mkv"
         clip.write_bytes(b"data")
@@ -336,7 +493,7 @@ class ServerTests(unittest.TestCase):
         self.assertFalse(folder.exists())
 
     def test_delete_rejects_invalid_paths(self):
-        folder = self.download_dir / "keep"
+        folder = self.user_root / "keep"
         folder.mkdir()
         self.addCleanup(folder.rmdir)
         status, payload = self.post("/api/files/delete", {"path": "bad"})
@@ -352,16 +509,19 @@ class ServerTests(unittest.TestCase):
         self.assertTrue(self.outside.exists())
 
     def test_file_serves_nested_audio(self):
-        folder = self.download_dir / "A Playlist"
+        folder = self.user_root / "A Playlist"
         folder.mkdir()
         (folder / "track.mp3").write_bytes(b"audio")
+        self.addCleanup(folder.rmdir)
+        self.addCleanup((folder / "track.mp3").unlink, missing_ok=True)
         status, headers, body = self.request("/files/A%20Playlist/track.mp3")
         self.assertEqual(status, 200)
         self.assertEqual(headers["Content-Type"], "audio/mpeg")
         self.assertEqual(body, b"audio")
 
     def test_file_rejects_traversal_and_outside_symlinks(self):
-        (self.download_dir / "link.txt").symlink_to(self.outside)
+        (self.user_root / "link.txt").symlink_to(self.outside)
+        self.addCleanup((self.user_root / "link.txt").unlink, missing_ok=True)
         for path in (
             "/files/%2e%2e/secret.txt",
             "/files/%2e%2e%2fsecret.txt",
@@ -373,9 +533,76 @@ class ServerTests(unittest.TestCase):
             status, _, _ = self.request(path)
             self.assertEqual(status, 404, path)
 
-    def test_watch_later_feed(self):
-        original = self.state.ytdlp.fetch_feed
+    def test_user_file_and_job_isolation(self):
+        other_file = self.other_root / "bobs.mkv"
+        other_file.write_bytes(b"bob")
+        self.addCleanup(other_file.unlink, missing_ok=True)
+        other_job = Job(
+            id="b0b123",
+            user_id=self.other_user_id,
+            video_id="uPOLtwCXjpc",
+            title="Bob",
+            channel="Channel",
+            thumbnail="",
+            quality="360",
+            status="completed",
+            filename="bobs.mkv",
+            created_at=time.time(),
+            updated_at=time.time(),
+        )
+        self.state.downloads._insert(other_job)
+        self.addCleanup(self._delete_job, other_job.id)
 
+        status, body = self.get("/api/files")
+        self.assertEqual(status, 200)
+        paths = {item["path"] for item in json.loads(body)["files"]}
+        self.assertNotIn("/files/bobs.mkv", paths)
+        status, body = self.get("/api/jobs")
+        self.assertEqual(status, 200)
+        self.assertNotIn("b0b123", {item["id"] for item in json.loads(body)["jobs"]})
+        status, _, _ = self.request("/files/bobs.mkv", opener=self.login_as("bob")[0])
+        self.assertEqual(status, 200)
+        status, _, _ = self.request("/files/bobs.mkv")
+        self.assertEqual(status, 404)
+        status, payload = self.post(
+            "/api/files/delete", {"path": "/files/bobs.mkv"}
+        )
+        self.assertEqual(status, 404)
+        self.assertTrue(other_file.exists())
+
+        status, _ = self.post("/api/jobs/b0b123/cancel", {})
+        self.assertEqual(status, 404)
+        bob_opener, bob_jar = self.login_as("bob")
+        status, _ = self.post(
+            "/api/jobs/b0b123/cancel", {}, opener=bob_opener, jar=bob_jar
+        )
+        self.assertEqual(status, 200)
+        status, _ = self.post(
+            "/api/files/delete",
+            {"path": "/files/bobs.mkv"},
+            opener=bob_opener,
+            jar=bob_jar,
+        )
+        self.assertEqual(status, 200)
+        self.assertFalse(other_file.exists())
+
+    def test_signed_token_is_scoped(self):
+        clip = self.user_root / "token.txt"
+        clip.write_bytes(b"token")
+        self.addCleanup(clip.unlink, missing_ok=True)
+        token = sign_stream_token("test-secret-key", self.user_id, "token.txt", 60)
+        public = urllib.request.build_opener()
+        with public.open(f"{self.base}/files/token.txt?token={token}", timeout=5) as response:
+            self.assertEqual(response.read(), b"token")
+        status, _, _ = self.request(f"/files/token.txt?token={token}-bad", opener=public)
+        self.assertEqual(status, 404)
+        other = self.user_root / "other.txt"
+        other.write_bytes(b"other")
+        self.addCleanup(other.unlink, missing_ok=True)
+        status, _, _ = self.request(f"/files/other.txt?token={token}", opener=public)
+        self.assertEqual(status, 404)
+
+    def test_watch_later_feed(self):
         def fake_fetch_feed(feed, limit, offset=0):
             return FeedResult(
                 feed=feed,
@@ -389,8 +616,7 @@ class ServerTests(unittest.TestCase):
                 fetched_at=time.time(),
             )
 
-        self.state.ytdlp.fetch_feed = fake_fetch_feed
-        self.addCleanup(setattr, self.state.ytdlp, "fetch_feed", original)
+        self.use_fake_ytdlp(fetch_feed=fake_fetch_feed)
         status, body = self.get("/api/feed?feed=watch_later&refresh=1")
         self.assertEqual(status, 200)
         payload = json.loads(body)
@@ -398,8 +624,6 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(payload["count"], 1)
 
     def test_favorites_feed(self):
-        original = self.state.ytdlp.fetch_feed
-
         def fake_fetch_feed(feed, limit, offset=0):
             return FeedResult(
                 feed=feed,
@@ -413,8 +637,7 @@ class ServerTests(unittest.TestCase):
                 fetched_at=time.time(),
             )
 
-        self.state.ytdlp.fetch_feed = fake_fetch_feed
-        self.addCleanup(setattr, self.state.ytdlp, "fetch_feed", original)
+        self.use_fake_ytdlp(fetch_feed=fake_fetch_feed)
         status, body = self.get("/api/feed?feed=favorites&refresh=1")
         self.assertEqual(status, 200)
         payload = json.loads(body)
@@ -422,7 +645,6 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(payload["count"], 1)
 
     def test_feed_pagination(self):
-        original = self.state.ytdlp.fetch_feed
         calls = []
 
         def fake_fetch_feed(feed, limit, offset=0):
@@ -436,8 +658,7 @@ class ServerTests(unittest.TestCase):
                 has_more=True,
             )
 
-        self.state.ytdlp.fetch_feed = fake_fetch_feed
-        self.addCleanup(setattr, self.state.ytdlp, "fetch_feed", original)
+        self.use_fake_ytdlp(fetch_feed=fake_fetch_feed)
         status, body = self.get(
             "/api/feed?feed=watch_later&limit=10&offset=50&refresh=1"
         )
@@ -450,7 +671,6 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(payload["next_offset"], 60)
 
     def test_subscriptions_api(self):
-        original = self.state.ytdlp.fetch_subscriptions
         calls = []
 
         def fake_fetch_subscriptions():
@@ -463,8 +683,7 @@ class ServerTests(unittest.TestCase):
                 fetched_at=time.time(),
             )
 
-        self.state.ytdlp.fetch_subscriptions = fake_fetch_subscriptions
-        self.addCleanup(setattr, self.state.ytdlp, "fetch_subscriptions", original)
+        self.use_fake_ytdlp(fetch_subscriptions=fake_fetch_subscriptions)
         status, body = self.get("/api/subscriptions?refresh=1")
         self.assertEqual(status, 200)
         payload = json.loads(body)
@@ -473,7 +692,6 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(payload["channels"][0]["name"], "Alpha")
 
     def test_channel_feed(self):
-        original = self.state.ytdlp.fetch_channel
         channel_id = "UChIs72whgZI9w6d6FhwGGHA"
         calls = []
 
@@ -494,8 +712,7 @@ class ServerTests(unittest.TestCase):
                 limit=limit,
             )
 
-        self.state.ytdlp.fetch_channel = fake_fetch_channel
-        self.addCleanup(setattr, self.state.ytdlp, "fetch_channel", original)
+        self.use_fake_ytdlp(fetch_channel=fake_fetch_channel)
         status, body = self.get(f"/api/feed?feed=subscriptions&channel_id={channel_id}")
         self.assertEqual(status, 200)
         payload = json.loads(body)
@@ -511,8 +728,6 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(error.code, 400)
 
     def test_search_feed(self):
-        original = self.state.ytdlp.search
-
         def fake_search(query, limit, offset=0):
             return FeedResult(
                 feed="search",
@@ -527,8 +742,7 @@ class ServerTests(unittest.TestCase):
                 query=query,
             )
 
-        self.state.ytdlp.search = fake_search
-        self.addCleanup(setattr, self.state.ytdlp, "search", original)
+        self.use_fake_ytdlp(search=fake_search)
         status, body = self.get("/api/feed?feed=search&q=table%20tennis&refresh=1")
         self.assertEqual(status, 200)
         payload = json.loads(body)
@@ -559,10 +773,11 @@ class ServerTests(unittest.TestCase):
             headers={
                 "Content-Type": "application/json",
                 "Origin": "https://evil.example",
+                "X-CSRF-Token": self.csrf(),
             },
         )
         with self.assertRaises(urllib.error.HTTPError) as context:
-            urllib.request.urlopen(request, timeout=5)
+            self.opener.open(request, timeout=5)
         error = context.exception
         self.addCleanup(error.close)
         self.assertEqual(error.code, 403)

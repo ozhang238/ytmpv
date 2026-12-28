@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import base64
 import dataclasses
+import hashlib
+import hmac
 import json
 import mimetypes
 import re
@@ -9,12 +12,35 @@ import time
 import urllib.parse
 from dataclasses import dataclass
 from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Callable
+
+from flask import Flask, Response, g, redirect, request, send_from_directory
+from werkzeug.exceptions import HTTPException
 
 from . import __version__
-from .auth import AuthSource
-from .downloads import DownloadManager
+from .auth import (
+    CSRF_COOKIE,
+    NO_AUTH,
+    SESSION_COOKIE,
+    SESSION_TTL,
+    AuthSource,
+    create_session,
+    delete_cookie_file,
+    delete_session,
+    lookup_session,
+    user_auth,
+    validate_cookie_text,
+    verify_password,
+    write_cookie_file,
+)
+from .db import Database
+from .downloads import (
+    DownloadManager,
+    Job,
+    stream_path_for_relative,
+    user_download_root,
+)
 from .ytdlp import (
     QUALITY_LABELS,
     CommentResult,
@@ -30,7 +56,7 @@ from .ytdlp import (
 )
 
 STATIC_DIR = Path(__file__).parent / "static"
-JOB_PATH_RE = re.compile(r"^/api/jobs/([a-f0-9]+)/cancel$")
+JOB_ID_RE = re.compile(r"^[a-f0-9]{1,32}$")
 MIME_TYPES = {
     ".mkv": "video/x-matroska",
     ".webm": "video/webm",
@@ -54,9 +80,14 @@ class AppConfig:
     host: str = "127.0.0.1"
     port: int = 8765
     download_dir: Path = Path.home() / "Downloads" / "ytmpv"
+    data_dir: Path = Path.home() / ".local" / "share" / "ytmpv"
     ytdlp_bin: str = "yt-dlp"
     feed_limit: int = 50
     feed_ttl: int = 300
+    secret_key: str = ""
+    cookie_secure: bool = True
+    session_ttl: int = SESSION_TTL
+    stream_token_ttl: int = 3600
 
 
 def _prune_cache(
@@ -80,8 +111,8 @@ def _prune_cache(
 
 
 class FeedService:
-    def __init__(self, ytdlp: Ytdlp, ttl: int = 300) -> None:
-        self.ytdlp = ytdlp
+    def __init__(self, state: "AppState", ttl: int = 300) -> None:
+        self.state = state
         self.ttl = ttl
         self.cache: dict[str, FeedResult] = {}
         self.lock = threading.Lock()
@@ -89,6 +120,7 @@ class FeedService:
 
     def _cache_key(
         self,
+        user_id: int,
         feed: str,
         query: str,
         channel_id: str,
@@ -101,10 +133,11 @@ class FeedService:
             key = f"search:{query.casefold()}"
         else:
             key = feed
-        return f"{key}:{limit}:{offset}"
+        return f"{int(user_id)}:{key}:{limit}:{offset}"
 
     def get(
         self,
+        user_id: int,
         feed: str,
         limit: int,
         force: bool = False,
@@ -112,10 +145,10 @@ class FeedService:
         channel_id: str = "",
         offset: int = 0,
     ) -> FeedResult:
-        key = self._cache_key(feed, query, channel_id, limit, offset)
+        key = self._cache_key(user_id, feed, query, channel_id, limit, offset)
         now = time.time()
         with self.lock:
-            _prune_cache(self.cache, self.ttl, now, 128)
+            _prune_cache(self.cache, self.ttl, now, 256)
             cached = self.cache.get(key)
             fetch_lock = self.fetch_locks.setdefault(key, threading.Lock())
         if cached and not force and now - cached.fetched_at < self.ttl:
@@ -128,13 +161,14 @@ class FeedService:
             if cached and not force and now - cached.fetched_at < self.ttl:
                 return dataclasses.replace(cached, from_cache=True)
 
+            ytdlp = self.state.ytdlp_for_user(user_id)
             try:
                 if channel_id:
-                    result = self.ytdlp.fetch_channel(channel_id, limit, offset)
+                    result = ytdlp.fetch_channel(channel_id, limit, offset)
                 elif feed == "search":
-                    result = self.ytdlp.search(query, limit, offset)
+                    result = ytdlp.search(query, limit, offset)
                 else:
-                    result = self.ytdlp.fetch_feed(feed, limit, offset)
+                    result = ytdlp.fetch_feed(feed, limit, offset)
             except YtdlpError as exc:
                 if cached:
                     stale = dataclasses.replace(
@@ -150,8 +184,8 @@ class FeedService:
 
 
 class CommentService:
-    def __init__(self, ytdlp: Ytdlp, ttl: int = 300) -> None:
-        self.ytdlp = ytdlp
+    def __init__(self, state: "AppState", ttl: int = 300) -> None:
+        self.state = state
         self.ttl = ttl
         self.cache: dict[str, CommentResult] = {}
         self.lock = threading.Lock()
@@ -159,14 +193,15 @@ class CommentService:
 
     def get(
         self,
+        user_id: int,
         video_id: str,
         limit: int,
         force: bool = False,
     ) -> CommentResult:
-        key = f"{video_id}:{limit}"
+        key = f"{int(user_id)}:{video_id}:{limit}"
         now = time.time()
         with self.lock:
-            _prune_cache(self.cache, self.ttl, now, 64)
+            _prune_cache(self.cache, self.ttl, now, 128)
             cached = self.cache.get(key)
             fetch_lock = self.fetch_locks.setdefault(key, threading.Lock())
         if cached and not force and now - cached.fetched_at < self.ttl:
@@ -179,8 +214,9 @@ class CommentService:
             if cached and not force and now - cached.fetched_at < self.ttl:
                 return dataclasses.replace(cached, from_cache=True)
 
+            ytdlp = self.state.ytdlp_for_user(user_id)
             try:
-                result = self.ytdlp.fetch_comments(video_id, limit)
+                result = ytdlp.fetch_comments(video_id, limit)
             except YtdlpError as exc:
                 if cached:
                     stale = dataclasses.replace(
@@ -196,20 +232,20 @@ class CommentService:
 
 
 class SubscriptionService:
-    def __init__(self, ytdlp: Ytdlp, ttl: int = 300) -> None:
-        self.ytdlp = ytdlp
+    def __init__(self, state: "AppState", ttl: int = 300) -> None:
+        self.state = state
         self.ttl = ttl
         self.lock = threading.Lock()
-        self.cache: SubscriptionResult | None = None
+        self.cache: dict[int, SubscriptionResult] = {}
 
-    def get(self, force: bool = False) -> SubscriptionResult:
+    def get(self, user_id: int, force: bool = False) -> SubscriptionResult:
         now = time.time()
         with self.lock:
-            cached = self.cache
+            cached = self.cache.get(int(user_id))
             if cached and not force and now - cached.fetched_at < self.ttl:
                 return dataclasses.replace(cached, from_cache=True)
             try:
-                result = self.ytdlp.fetch_subscriptions()
+                result = self.state.ytdlp_for_user(user_id).fetch_subscriptions()
             except YtdlpError as exc:
                 if cached:
                     return dataclasses.replace(
@@ -218,55 +254,89 @@ class SubscriptionService:
                         from_cache=True,
                     )
                 raise
-            self.cache = result
+            self.cache[int(user_id)] = result
             return result
 
 
+class LoginLimiter:
+    def __init__(self, max_attempts: int = 5, window: int = 900) -> None:
+        self.max_attempts = max_attempts
+        self.window = window
+        self.attempts: dict[str, list[float]] = {}
+        self.lock = threading.Lock()
+
+    def _prune(self, username: str, now: float) -> list[float]:
+        entries = [stamp for stamp in self.attempts.get(username, []) if now - stamp < self.window]
+        if entries:
+            self.attempts[username] = entries
+        else:
+            self.attempts.pop(username, None)
+        return entries
+
+    def allowed(self, username: str) -> bool:
+        now = time.time()
+        with self.lock:
+            return len(self._prune(username, now)) < self.max_attempts
+
+    def failed(self, username: str) -> None:
+        now = time.time()
+        with self.lock:
+            entries = self._prune(username, now)
+            entries.append(now)
+            self.attempts[username] = entries
+
+    def succeeded(self, username: str) -> None:
+        with self.lock:
+            self.attempts.pop(username, None)
+
+
 class AppState:
-    def __init__(self, config: AppConfig, auth: AuthSource) -> None:
+    def __init__(self, config: AppConfig, db: Database) -> None:
         self.config = config
-        self.auth = auth
+        self.db = db
         self.started_at = time.time()
-        self.ytdlp = Ytdlp(config.ytdlp_bin, auth)
-        self.feeds = FeedService(self.ytdlp, config.feed_ttl)
-        self.comments = CommentService(self.ytdlp, config.feed_ttl)
-        self.subscriptions = SubscriptionService(self.ytdlp, config.feed_ttl)
-        self.downloads = DownloadManager(
-            self.ytdlp,
-            config.download_dir.expanduser(),
-        )
-        self.created_files: set[str] = set()
-        self.ytdlp_version = self._safe_version(self.ytdlp.version)
+        self.feeds = FeedService(self, config.feed_ttl)
+        self.comments = CommentService(self, config.feed_ttl)
+        self.subscriptions = SubscriptionService(self, config.feed_ttl)
+        self.downloads = DownloadManager(db, config.ytdlp_bin, config.download_dir)
+        self.ytdlp_version = self._safe_version(Ytdlp(config.ytdlp_bin).version)
+        self.login_limiter = LoginLimiter()
 
     @staticmethod
-    def _safe_version(function) -> str:
+    def _safe_version(function: Callable[[], str]) -> str:
         try:
             return function()
         except (YtdlpError, OSError):
             return ""
 
-    def status(self) -> dict[str, object]:
+    def auth_for_user(self, user_id: int) -> AuthSource:
+        return user_auth(self.config.data_dir, user_id)
+
+    def ytdlp_for_user(self, user_id: int) -> Ytdlp:
+        return Ytdlp(self.config.ytdlp_bin, self.auth_for_user(user_id))
+
+    def status(self, user: dict[str, object]) -> dict[str, object]:
         return {
             "name": "ytmpv",
             "version": __version__,
+            "user": user,
             "yt_dlp": {
-                "available": self.ytdlp.available(),
+                "available": Ytdlp(self.config.ytdlp_bin).available(),
                 "version": self.ytdlp_version,
                 "binary": self.config.ytdlp_bin,
             },
-            "auth": self.auth.to_dict(),
-            "download_dir": str(self.config.download_dir.expanduser()),
-            "active_downloads": self.downloads.active_count(),
+            "auth": self.auth_for_user(int(user["id"])).to_dict(),
+            "active_downloads": self.downloads.active_count(int(user["id"])),
             "qualities": [{"value": key, "label": label} for key, label in QUALITY_LABELS.items()],
             "feed_ttl": self.config.feed_ttl,
             "feed_limit": self.config.feed_limit,
         }
 
-    def _download_root(self) -> Path:
-        return self.config.download_dir.expanduser().resolve()
+    def _download_root(self, user_id: int) -> Path:
+        return user_download_root(self.config.download_dir, user_id)
 
-    def list_downloads(self) -> list[dict[str, object]]:
-        root = self._download_root()
+    def list_downloads(self, user_id: int) -> list[dict[str, object]]:
+        root = self._download_root(user_id)
         if not root.is_dir():
             return []
         files: list[dict[str, object]] = []
@@ -297,8 +367,8 @@ class AppState:
                     {
                         "path": "/files/"
                         + urllib.parse.quote(relative.as_posix(), safe="/"),
-                        "name": child.name,
                         "relative_path": relative.as_posix(),
+                        "name": child.name,
                         "directory": "" if parent == "." else parent,
                         "size": stat.st_size,
                         "modified": stat.st_mtime,
@@ -312,11 +382,19 @@ class AppState:
         )
         return files
 
-    def delete_download(self, stream_path: str) -> dict[str, object]:
+    def delete_download(self, user_id: int, stream_path: str) -> dict[str, object]:
         if not isinstance(stream_path, str) or not stream_path.startswith("/files/"):
             raise ValueError("Invalid file path")
-        root = self._download_root()
-        candidate = _resolve_download_path(root, stream_path.removeprefix("/files/"))
+        try:
+            decoded = urllib.parse.unquote(
+                stream_path.removeprefix("/files/"),
+                encoding="utf-8",
+                errors="strict",
+            )
+        except UnicodeDecodeError as exc:
+            raise ValueError("Invalid file path") from exc
+        root = self._download_root(user_id)
+        candidate = _resolve_download_path(root, decoded)
         if candidate is None or not candidate.is_file():
             raise FileNotFoundError("File not found")
         try:
@@ -338,15 +416,23 @@ def _json_bytes(payload: object) -> bytes:
     return json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
 
+def _json_response(payload: object, status: int = 200) -> Response:
+    return Response(
+        _json_bytes(payload),
+        status=status,
+        content_type="application/json; charset=utf-8",
+    )
+
+
+def _json_error(message: str, status: int = 400) -> Response:
+    return _json_response({"error": message}, status)
+
+
 def _mime_type(path: Path) -> str:
     return MIME_TYPES.get(path.suffix.lower()) or mimetypes.guess_type(str(path))[0] or "application/octet-stream"
 
 
-def _resolve_download_path(root: Path, raw_path: str) -> Path | None:
-    try:
-        decoded = urllib.parse.unquote(raw_path, encoding="utf-8", errors="strict")
-    except UnicodeDecodeError:
-        return None
+def _resolve_download_path(root: Path, decoded: str) -> Path | None:
     if not decoded or "\x00" in decoded or "\\" in decoded:
         return None
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in decoded):
@@ -393,423 +479,604 @@ def _parse_range(header: str, size: int) -> tuple[int, int]:
     return start, min(end, size - 1)
 
 
-def create_handler(state: AppState):
-    class Handler(BaseHTTPRequestHandler):
-        server_version = "ytmpv"
-        protocol_version = "HTTP/1.1"
+def _b64encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
-        def log_message(self, fmt, *args):
-            print(f"{self.address_string()} - {fmt % args}")
 
-        def _security_headers(self) -> None:
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Referrer-Policy", "no-referrer")
-            self.send_header("X-Frame-Options", "DENY")
-            self.send_header(
-                "Content-Security-Policy",
-                "default-src 'self'; "
-                "img-src 'self' https://i.ytimg.com https://img.youtube.com data:; "
-                "script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; "
-                "frame-src https://www.youtube.com https://www.youtube-nocookie.com; "
-                "base-uri 'none'; frame-ancestors 'none'",
-            )
+def _b64decode(text: str) -> bytes:
+    padding = "=" * (-len(text) % 4)
+    return base64.urlsafe_b64decode(text + padding)
 
-        def _send_json(self, payload: object, status: int = 200) -> None:
-            body = _json_bytes(payload)
-            self.send_response(status)
-            self._security_headers()
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            if self.command != "HEAD":
-                self.wfile.write(body)
 
-        def _send_error_json(self, message: str, status: int = 400) -> None:
-            self._send_json({"error": message}, status)
+def sign_stream_token(
+    secret_key: str,
+    user_id: int,
+    relative_path: str,
+    ttl: int = 3600,
+) -> str:
+    payload = _b64encode(
+        json.dumps(
+            {
+                "uid": int(user_id),
+                "path": relative_path,
+                "exp": int(time.time() + ttl),
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+    )
+    signature = _b64encode(
+        hmac.new(secret_key.encode("utf-8"), payload.encode("ascii"), hashlib.sha256).digest()
+    )
+    return f"{payload}.{signature}"
 
-        def _send_file(self, path: Path, cache: bool = False) -> None:
+
+def verify_stream_token(secret_key: str, token: str) -> tuple[int, str] | None:
+    if not token:
+        return None
+    try:
+        payload, signature = token.split(".", 1)
+        expected = _b64encode(
+            hmac.new(secret_key.encode("utf-8"), payload.encode("ascii"), hashlib.sha256).digest()
+        )
+        if not hmac.compare_digest(signature, expected):
+            return None
+        data = json.loads(_b64decode(payload))
+        if not isinstance(data, dict):
+            return None
+        uid = int(data["uid"])
+        path = str(data["path"])
+        expires = int(data["exp"])
+        if expires < time.time():
+            return None
+        if not path or Path(path).is_absolute() or any(part in {"", ".", ".."} for part in Path(path).parts):
+            return None
+        return uid, path
+    except (ValueError, TypeError, KeyError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+
+
+def _signed_stream_fields(
+    state: AppState,
+    user_id: int,
+    relative_path: str,
+) -> dict[str, object]:
+    if not relative_path:
+        return {"stream_path": "", "stream_token": "", "stream_url": ""}
+    stream_path = stream_path_for_relative(relative_path)
+    if not stream_path:
+        return {"stream_path": "", "stream_token": "", "stream_url": ""}
+    token = sign_stream_token(
+        state.config.secret_key,
+        user_id,
+        relative_path,
+        state.config.stream_token_ttl,
+    )
+    return {
+        "stream_path": stream_path,
+        "stream_token": token,
+        "stream_url": f"{stream_path}?token={urllib.parse.quote(token, safe='')}",
+    }
+
+
+def _serialize_job(state: AppState, job: Job) -> dict[str, object]:
+    payload = job.to_dict()
+    signed = _signed_stream_fields(state, job.user_id, job.filename)
+    payload["stream_path"] = signed["stream_path"]
+    payload["stream_token"] = signed["stream_token"]
+    payload["stream_url"] = signed["stream_url"]
+    return payload
+
+
+def _serialize_file(state: AppState, user_id: int, file: dict[str, object]) -> dict[str, object]:
+    payload = dict(file)
+    signed = _signed_stream_fields(state, user_id, str(payload["relative_path"]))
+    payload.update(signed)
+    return payload
+
+
+def _file_response(candidate: Path, head: bool) -> Response:
+    try:
+        file = candidate.open("rb")
+    except OSError:
+        return _json_error("Not found", HTTPStatus.NOT_FOUND)
+
+    with file:
+        size = file.seek(0, 2)
+        file.seek(0)
+        range_header = request.headers.get("Range")
+        start, end, partial = 0, size - 1, False
+        if range_header:
             try:
-                body = path.read_bytes()
-            except OSError:
-                self._send_error_json("Not found", HTTPStatus.NOT_FOUND)
-                return
-            content_type = _mime_type(path)
-            if path.suffix == ".js":
-                content_type = "text/javascript; charset=utf-8"
-            elif path.suffix == ".css":
-                content_type = "text/css; charset=utf-8"
-            elif path.suffix == ".html":
-                content_type = "text/html; charset=utf-8"
-            elif path.suffix == ".svg":
-                content_type = "image/svg+xml"
-            self.send_response(HTTPStatus.OK)
-            self._security_headers()
-            self.send_header("Content-Type", content_type)
-            self.send_header("Cache-Control", "public, max-age=3600" if cache else "no-store")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            if self.command != "HEAD":
-                self.wfile.write(body)
+                start, end = _parse_range(range_header, size)
+            except ValueError:
+                return _range_not_satisfiable(size)
+            partial = True
+        length = max(0, end - start + 1) if size > 0 else 0
+        status = HTTPStatus.PARTIAL_CONTENT if partial else HTTPStatus.OK
+        headers = {
+            "Content-Type": _mime_type(candidate),
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "private, max-age=0, must-revalidate",
+            "Content-Length": str(length),
+        }
+        if partial:
+            headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+        if head or length <= 0:
+            response = Response(status=status, headers=headers)
+            response.headers["Content-Length"] = str(length)
+            return response
 
-        def _send_range_not_satisfiable(self, size: int) -> None:
-            body = _json_bytes({"error": "Requested range not satisfiable"})
-            self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
-            self._security_headers()
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Range", f"bytes */{size}")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            if self.command != "HEAD":
-                self.wfile.write(body)
-
-        def _serve_download(self, raw_path: str, head: bool = False) -> None:
-            root = state.config.download_dir.expanduser().resolve()
-            candidate = _resolve_download_path(root, raw_path)
-            if candidate is None or not candidate.is_file():
-                self._send_error_json("Not found", HTTPStatus.NOT_FOUND)
-                return
-            try:
-                file = candidate.open("rb")
-            except OSError:
-                self._send_error_json("Not found", HTTPStatus.NOT_FOUND)
-                return
-
-            with file:
-                size = file.seek(0, 2)
-                file.seek(0)
-                range_header = self.headers.get("Range")
-                start, end, partial = 0, size - 1, False
-                if range_header:
-                    try:
-                        start, end = _parse_range(range_header, size)
-                    except ValueError:
-                        self._send_range_not_satisfiable(size)
-                        return
-                    partial = True
-                length = max(0, end - start + 1) if size > 0 else 0
-                self.send_response(
-                    HTTPStatus.PARTIAL_CONTENT if partial else HTTPStatus.OK
-                )
-                self._security_headers()
-                self.send_header("Content-Type", _mime_type(candidate))
-                self.send_header("Accept-Ranges", "bytes")
-                self.send_header("Cache-Control", "private, max-age=0, must-revalidate")
-                if partial:
-                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
-                self.send_header("Content-Length", str(length))
-                self.end_headers()
-                if head or length <= 0:
-                    return
-                file.seek(start)
+        def generate():
+            with candidate.open("rb") as handle:
+                handle.seek(start)
                 remaining = length
                 while remaining > 0:
-                    chunk = file.read(min(65536, remaining))
+                    chunk = handle.read(min(65536, remaining))
                     if not chunk:
                         break
-                    try:
-                        self.wfile.write(chunk)
-                    except (BrokenPipeError, ConnectionResetError):
-                        return
                     remaining -= len(chunk)
+                    yield chunk
 
-        def do_HEAD(self) -> None:
-            parsed = urllib.parse.urlparse(self.path)
-            if parsed.path.startswith("/files/"):
-                self._serve_download(parsed.path.removeprefix("/files/"), head=True)
-                return
-            self.send_response(HTTPStatus.NOT_FOUND)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
+        return Response(generate(), status=status, headers=headers)
 
-        def do_GET(self) -> None:
-            parsed = urllib.parse.urlparse(self.path)
-            path = parsed.path
-            query = urllib.parse.parse_qs(parsed.query)
 
-            if path == "/api/status":
-                self._send_json(state.status())
-                return
-            if path == "/api/feed":
-                self._handle_feed(query)
-                return
-            if path == "/api/subscriptions":
-                force = (query.get("refresh") or ["0"])[0] in {"1", "true", "yes"}
-                try:
-                    result = state.subscriptions.get(force)
-                except YtdlpError as exc:
-                    self._send_error_json(str(exc), HTTPStatus.BAD_GATEWAY)
-                    return
-                self._send_json(result.to_dict())
-                return
-            if path == "/api/channel/playlists":
-                channel_id = (query.get("channel_id") or [""])[0].strip()
-                try:
-                    validate_channel_id(channel_id)
-                except ValueError as exc:
-                    self._send_error_json(str(exc), HTTPStatus.BAD_REQUEST)
-                    return
-                force = (query.get("refresh") or ["0"])[0] in {"1", "true", "yes"}
-                try:
-                    # simple cache via ytdlp call each time; could add service later
-                    result = state.ytdlp.fetch_channel_playlists(channel_id)
-                except YtdlpError as exc:
-                    self._send_error_json(str(exc), HTTPStatus.BAD_GATEWAY)
-                    return
-                self._send_json(result.to_dict())
-                return
-            if path == "/api/playlist":
-                pl_id = (query.get("list") or [""])[0].strip()
-                try:
-                    validate_playlist_list_id(pl_id)
-                except ValueError as exc:
-                    self._send_error_json(str(exc), HTTPStatus.BAD_REQUEST)
-                    return
-                try:
-                    limit = int((query.get("limit") or ["50"])[0])
-                except ValueError:
-                    limit = 50
-                limit = max(1, min(limit, 100))
-                try:
-                    offset = int((query.get("offset") or ["0"])[0])
-                except ValueError:
-                    offset = 0
-                offset = max(0, min(offset, 100_000))
-                try:
-                    result = state.ytdlp.fetch_playlist_videos(pl_id, limit, offset)
-                except YtdlpError as exc:
-                    self._send_error_json(str(exc), HTTPStatus.BAD_GATEWAY)
-                    return
-                payload = result.to_dict()
-                payload["playlist_id"] = pl_id
-                self._send_json(payload)
-                return
-            if path == "/api/comments":
-                self._handle_comments(query)
-                return
-            if path == "/api/jobs":
-                self._send_json(
-                    {
-                        "jobs": state.downloads.list(),
-                        "active": state.downloads.active_count(),
-                        "download_dir": str(state.config.download_dir.expanduser()),
-                    }
-                )
-                return
-            if path == "/api/files":
-                files = state.list_downloads()
-                self._send_json(
-                    {
-                        "files": files,
-                        "count": len(files),
-                        "total_size": sum(int(item["size"]) for item in files),
-                        "download_dir": str(state.config.download_dir.expanduser()),
-                    }
-                )
-                return
-            if path.startswith("/files/"):
-                self._serve_download(path.removeprefix("/files/"))
-                return
-            if path == "/":
-                self._send_file(STATIC_DIR / "index.html")
-                return
-            if path == "/comments":
-                self._send_file(STATIC_DIR / "comments.html")
-                return
-            if path == "/playlist":
-                self._send_file(STATIC_DIR / "playlist.html")
-                return
-            if path == "/downloads":
-                self._send_file(STATIC_DIR / "downloads.html")
-                return
-            if path == "/favicon.svg":
-                self._send_file(STATIC_DIR / "favicon.svg", cache=True)
-                return
-            if path.startswith("/static/"):
-                name = path.removeprefix("/static/")
-                candidate = (STATIC_DIR / name).resolve()
-                if STATIC_DIR.resolve() not in candidate.parents or not candidate.is_file():
-                    self._send_error_json("Not found", HTTPStatus.NOT_FOUND)
-                    return
-                self._send_file(candidate)
-                return
-            self._send_error_json("Not found", HTTPStatus.NOT_FOUND)
+def _range_not_satisfiable(size: int) -> Response:
+    response = _json_error("Requested range not satisfiable", HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+    response.headers["Content-Range"] = f"bytes */{size}"
+    return response
 
-        def _handle_feed(self, query: dict[str, list[str]]) -> None:
-            feed = (query.get("feed") or ["home"])[0]
-            if feed not in {"home", "subscriptions", "watch_later", "favorites", "search"}:
-                self._send_error_json("Unknown feed", HTTPStatus.BAD_REQUEST)
-                return
-            search_query = " ".join((query.get("q") or [""])[0].split())
-            channel_id = (query.get("channel_id") or [""])[0].strip()
-            if feed == "search" and not search_query:
-                self._send_error_json("Search query is required", HTTPStatus.BAD_REQUEST)
-                return
-            if len(search_query) > 200:
-                self._send_error_json("Search query is too long", HTTPStatus.BAD_REQUEST)
-                return
-            if channel_id:
-                try:
-                    validate_channel_id(channel_id)
-                except ValueError as exc:
-                    self._send_error_json(str(exc), HTTPStatus.BAD_REQUEST)
-                    return
+
+def _json_body() -> dict[str, object]:
+    if not request.is_json:
+        raise ValueError("Expected application/json")
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        raise ValueError("Expected a JSON object")
+    return payload
+
+
+def create_app(config: AppConfig, db: Database | None = None) -> tuple[Flask, AppState]:
+    if not config.secret_key:
+        raise ValueError("A non-empty secret_key is required")
+    database = db or Database(config.data_dir / "ytmpv.sqlite")
+    state = AppState(config, database)
+    state.app = None  # set below; helps tests access the Flask app
+    app = Flask(__name__, static_folder=None)
+    app.config["MAX_CONTENT_LENGTH"] = 3_000_000
+    app.json.ensure_ascii = False
+    state.app = app
+
+    @app.after_request
+    def security_headers(response: Response) -> Response:
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; "
+            "img-src 'self' https://i.ytimg.com https://img.youtube.com data:; "
+            "script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; "
+            "frame-src https://www.youtube.com https://www.youtube-nocookie.com; "
+            "base-uri 'none'; frame-ancestors 'none'",
+        )
+        if not request.path.startswith("/files/"):
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @app.before_request
+    def authenticate():
+        g.user = None
+        g.session = None
+        g.session_token = None
+        g.stream_user_id = None
+        token = request.cookies.get(SESSION_COOKIE)
+        if token:
+            session = lookup_session(state.db, token)
+            if session:
+                g.user = {
+                    "id": int(session["user_id"]),
+                    "username": str(session["username"]),
+                    "is_admin": bool(session["is_admin"]),
+                }
+                g.session = session
+                g.session_token = token
+
+        path = request.path
+        if path.startswith("/files/"):
+            return None
+        if path in {"/login", "/favicon.svg", "/api/auth/login"} or path.startswith("/static/"):
+            return None
+        if g.user is None:
+            if path.startswith("/api/"):
+                return _json_error("Authentication required", HTTPStatus.UNAUTHORIZED)
+            return redirect("/login")
+        if request.method not in {"GET", "HEAD", "OPTIONS"}:
+            origin = request.headers.get("Origin")
+            if origin:
+                parsed = urllib.parse.urlparse(origin)
+                if parsed.netloc != request.host:
+                    return _json_error("Cross-origin request rejected", HTTPStatus.FORBIDDEN)
+            sent = request.headers.get("X-CSRF-Token", "")
+            expected = str(g.session["csrf_token"])
+            if not sent or not hmac.compare_digest(sent, expected):
+                return _json_error("Invalid CSRF token", HTTPStatus.FORBIDDEN)
+        return None
+
+    def current_user_id() -> int:
+        return int(g.user["id"])
+
+    @app.get("/login")
+    def login_page():
+        return send_from_directory(STATIC_DIR, "login.html")
+
+    @app.get("/favicon.svg")
+    def favicon():
+        return send_from_directory(STATIC_DIR, "favicon.svg", mimetype="image/svg+xml")
+
+    @app.get("/static/<path:filename>")
+    def static_files(filename: str):
+        return send_from_directory(STATIC_DIR, filename)
+
+    @app.get("/")
+    def index_page():
+        return send_from_directory(STATIC_DIR, "index.html")
+
+    @app.get("/comments")
+    def comments_page():
+        return send_from_directory(STATIC_DIR, "comments.html")
+
+    @app.get("/playlist")
+    def playlist_page():
+        return send_from_directory(STATIC_DIR, "playlist.html")
+
+    @app.get("/downloads")
+    def downloads_page():
+        return send_from_directory(STATIC_DIR, "downloads.html")
+
+    @app.get("/settings")
+    def settings_page():
+        return send_from_directory(STATIC_DIR, "settings.html")
+
+    @app.post("/api/auth/login")
+    def login():
+        origin = request.headers.get("Origin")
+        if origin:
+            parsed = urllib.parse.urlparse(origin)
+            if parsed.netloc != request.host:
+                return _json_error("Cross-origin request rejected", HTTPStatus.FORBIDDEN)
+        try:
+            payload = _json_body()
+        except ValueError as exc:
+            return _json_error(str(exc), HTTPStatus.BAD_REQUEST)
+        username = str(payload.get("username", "")).strip()
+        password = str(payload.get("password", ""))
+        if not username or not password:
+            return _json_error("Username and password are required", HTTPStatus.BAD_REQUEST)
+        if not state.login_limiter.allowed(username):
+            return _json_error("Too many login attempts; try again later", HTTPStatus.TOO_MANY_REQUESTS)
+        with state.db.connection() as conn:
+            row = conn.execute(
+                "SELECT id, username, password_hash, is_admin, disabled_at FROM users WHERE username = ?",
+                (username,),
+            ).fetchone()
+        if not row or row["disabled_at"] is not None or not verify_password(str(row["password_hash"]), password):
+            state.login_limiter.failed(username)
+            return _json_error("Invalid username or password", HTTPStatus.UNAUTHORIZED)
+        state.login_limiter.succeeded(username)
+        token, csrf = create_session(state.db, int(row["id"]), config.session_ttl)
+        response = _json_response(
+            {
+                "user": {
+                    "id": int(row["id"]),
+                    "username": str(row["username"]),
+                    "is_admin": bool(row["is_admin"]),
+                }
+            }
+        )
+        response.set_cookie(
+            SESSION_COOKIE,
+            token,
+            max_age=config.session_ttl,
+            httponly=True,
+            secure=config.cookie_secure,
+            samesite="Lax",
+            path="/",
+        )
+        response.set_cookie(
+            CSRF_COOKIE,
+            csrf,
+            max_age=config.session_ttl,
+            httponly=False,
+            secure=config.cookie_secure,
+            samesite="Lax",
+            path="/",
+        )
+        return response
+
+    @app.post("/api/auth/logout")
+    def logout():
+        token = g.session_token or ""
+        delete_session(state.db, token)
+        response = _json_response({"ok": True})
+        response.delete_cookie(SESSION_COOKIE, path="/")
+        response.delete_cookie(CSRF_COOKIE, path="/")
+        return response
+
+    @app.get("/api/me")
+    def me():
+        uid = current_user_id()
+        return _json_response(
+            {
+                "user": g.user,
+                "auth": state.auth_for_user(uid).to_dict(),
+            }
+        )
+
+    @app.get("/api/status")
+    def status():
+        return _json_response(state.status(g.user))
+
+    @app.get("/api/me/cookies")
+    def get_cookies():
+        return _json_response({"auth": state.auth_for_user(current_user_id()).to_dict()})
+
+    @app.post("/api/me/cookies")
+    @app.put("/api/me/cookies")
+    def upload_cookies():
+        try:
+            payload = _json_body()
+        except ValueError as exc:
+            return _json_error(str(exc), HTTPStatus.BAD_REQUEST)
+        text = payload.get("cookies")
+        if not isinstance(text, str):
+            return _json_error("Invalid cookies file", HTTPStatus.BAD_REQUEST)
+        try:
+            write_cookie_file(state.config.data_dir, current_user_id(), text)
+        except ValueError as exc:
+            return _json_error(str(exc), HTTPStatus.BAD_REQUEST)
+        return _json_response({"auth": state.auth_for_user(current_user_id()).to_dict()})
+
+    @app.delete("/api/me/cookies")
+    def remove_cookies():
+        delete_cookie_file(state.config.data_dir, current_user_id())
+        return _json_response({"auth": state.auth_for_user(current_user_id()).to_dict()})
+
+    @app.get("/api/feed")
+    def feed():
+        uid = current_user_id()
+        feed_name = (request.args.get("feed") or "home").strip()
+        if feed_name not in {"home", "subscriptions", "watch_later", "favorites", "search"}:
+            return _json_error("Unknown feed", HTTPStatus.BAD_REQUEST)
+        search_query = " ".join((request.args.get("q") or "").split())
+        channel_id = (request.args.get("channel_id") or "").strip()
+        if feed_name == "search" and not search_query:
+            return _json_error("Search query is required", HTTPStatus.BAD_REQUEST)
+        if len(search_query) > 200:
+            return _json_error("Search query is too long", HTTPStatus.BAD_REQUEST)
+        if channel_id:
             try:
-                limit = int((query.get("limit") or [str(state.config.feed_limit)])[0])
-            except ValueError:
-                limit = state.config.feed_limit
-            limit = max(1, min(limit, 100))
-            try:
-                offset = int((query.get("offset") or ["0"])[0])
-            except ValueError:
-                offset = 0
-            offset = max(0, min(offset, 100_000))
-            force = (query.get("refresh") or ["0"])[0] in {"1", "true", "yes"}
-            try:
-                result = state.feeds.get(
-                    feed,
-                    limit,
-                    force,
-                    search_query,
-                    channel_id,
-                    offset,
-                )
-            except YtdlpError as exc:
-                self._send_error_json(str(exc), HTTPStatus.BAD_GATEWAY)
-                return
-            payload = result.to_dict()
-            payload["auth"] = state.auth.to_dict()
-            self._send_json(payload)
-
-        def _handle_comments(self, query: dict[str, list[str]]) -> None:
-            video_id = (query.get("video_id") or [""])[0].strip()
-            try:
-                validate_video_id(video_id)
+                validate_channel_id(channel_id)
             except ValueError as exc:
-                self._send_error_json(str(exc), HTTPStatus.BAD_REQUEST)
-                return
-            try:
-                limit = int((query.get("limit") or ["300"])[0])
-            except ValueError:
-                limit = 300
-            limit = max(1, min(limit, 1000))
-            force = (query.get("refresh") or ["0"])[0] in {"1", "true", "yes"}
-            try:
-                result = state.comments.get(video_id, limit, force)
-            except YtdlpError as exc:
-                self._send_error_json(str(exc), HTTPStatus.BAD_GATEWAY)
-                return
-            self._send_json(result.to_dict())
+                return _json_error(str(exc), HTTPStatus.BAD_REQUEST)
+        try:
+            limit = int(request.args.get("limit") or state.config.feed_limit)
+        except ValueError:
+            limit = state.config.feed_limit
+        limit = max(1, min(limit, 100))
+        try:
+            offset = int(request.args.get("offset") or "0")
+        except ValueError:
+            offset = 0
+        offset = max(0, min(offset, 100_000))
+        force = (request.args.get("refresh") or "0") in {"1", "true", "yes"}
+        try:
+            result = state.feeds.get(uid, feed_name, limit, force, search_query, channel_id, offset)
+        except YtdlpError as exc:
+            return _json_error(str(exc), HTTPStatus.BAD_GATEWAY)
+        payload = result.to_dict()
+        payload["auth"] = state.auth_for_user(uid).to_dict()
+        return _json_response(payload)
 
-        def _read_json(self) -> dict[str, object]:
-            content_type = self.headers.get("Content-Type", "")
-            if "application/json" not in content_type:
-                raise ValueError("Expected application/json")
-            try:
-                length = int(self.headers.get("Content-Length", "0"))
-            except ValueError as exc:
-                raise ValueError("Invalid request length") from exc
-            if length <= 0 or length > 1_000_000:
-                raise ValueError("Invalid request body")
-            raw = self.rfile.read(length)
-            try:
-                payload = json.loads(raw)
-            except json.JSONDecodeError as exc:
-                raise ValueError("Invalid JSON") from exc
-            if not isinstance(payload, dict):
-                raise ValueError("Expected a JSON object")
-            return payload
+    @app.get("/api/subscriptions")
+    def subscriptions():
+        uid = current_user_id()
+        force = (request.args.get("refresh") or "0") in {"1", "true", "yes"}
+        try:
+            result = state.subscriptions.get(uid, force)
+        except YtdlpError as exc:
+            return _json_error(str(exc), HTTPStatus.BAD_GATEWAY)
+        return _json_response(result.to_dict())
 
-        def _same_origin(self) -> bool:
-            origin = self.headers.get("Origin")
-            if not origin:
-                return True
-            host = self.headers.get("Host", "")
-            return urllib.parse.urlparse(origin).netloc == host
+    @app.get("/api/channel/playlists")
+    def channel_playlists():
+        uid = current_user_id()
+        channel_id = (request.args.get("channel_id") or "").strip()
+        try:
+            validate_channel_id(channel_id)
+        except ValueError as exc:
+            return _json_error(str(exc), HTTPStatus.BAD_REQUEST)
+        try:
+            result = state.ytdlp_for_user(uid).fetch_channel_playlists(channel_id)
+        except YtdlpError as exc:
+            return _json_error(str(exc), HTTPStatus.BAD_GATEWAY)
+        return _json_response(result.to_dict())
 
-        def do_POST(self) -> None:
-            if not self._same_origin():
-                self._send_error_json("Cross-origin request rejected", HTTPStatus.FORBIDDEN)
-                return
-            path = urllib.parse.urlparse(self.path).path
-            try:
-                payload = self._read_json()
-            except ValueError as exc:
-                self._send_error_json(str(exc), HTTPStatus.BAD_REQUEST)
-                return
+    @app.get("/api/playlist")
+    def playlist():
+        uid = current_user_id()
+        playlist_id = (request.args.get("list") or "").strip()
+        try:
+            validate_playlist_list_id(playlist_id)
+        except ValueError as exc:
+            return _json_error(str(exc), HTTPStatus.BAD_REQUEST)
+        try:
+            limit = int(request.args.get("limit") or "50")
+        except ValueError:
+            limit = 50
+        limit = max(1, min(limit, 100))
+        try:
+            offset = int(request.args.get("offset") or "0")
+        except ValueError:
+            offset = 0
+        offset = max(0, min(offset, 100_000))
+        try:
+            result = state.ytdlp_for_user(uid).fetch_playlist_videos(playlist_id, limit, offset)
+        except YtdlpError as exc:
+            return _json_error(str(exc), HTTPStatus.BAD_GATEWAY)
+        payload = result.to_dict()
+        payload["playlist_id"] = playlist_id
+        return _json_response(payload)
 
-            if path == "/api/download":
-                self._handle_download(payload)
-                return
-            if path == "/api/download_playlist":
-                playlist_id = str(payload.get("playlist_id", ""))
-                title = str(payload.get("title", ""))
-                channel = str(payload.get("channel", ""))
-                quality = str(payload.get("quality", "best"))
-                try:
-                    job = state.downloads.create_playlist(playlist_id, title, channel, quality)
-                except (ValueError, YtdlpError) as exc:
-                    self._send_error_json(str(exc), HTTPStatus.BAD_REQUEST)
-                    return
-                self._send_json({"job": job}, HTTPStatus.CREATED)
-                return
-            if path == "/api/downloads/clear":
-                state.downloads.clear_finished()
-                self._send_json({"ok": True})
-                return
-            if path == "/api/files/delete":
-                target = payload.get("path")
-                if not isinstance(target, str):
-                    self._send_error_json("Invalid file path", HTTPStatus.BAD_REQUEST)
-                    return
-                try:
-                    result = state.delete_download(target)
-                except FileNotFoundError:
-                    self._send_error_json("File not found", HTTPStatus.NOT_FOUND)
-                except (ValueError, OSError) as exc:
-                    self._send_error_json(str(exc), HTTPStatus.BAD_REQUEST)
-                else:
-                    self._send_json(result)
-                return
+    @app.get("/api/comments")
+    def comments():
+        uid = current_user_id()
+        video_id = (request.args.get("video_id") or "").strip()
+        try:
+            validate_video_id(video_id)
+        except ValueError as exc:
+            return _json_error(str(exc), HTTPStatus.BAD_REQUEST)
+        try:
+            limit = int(request.args.get("limit") or "300")
+        except ValueError:
+            limit = 300
+        limit = max(1, min(limit, 1000))
+        force = (request.args.get("refresh") or "0") in {"1", "true", "yes"}
+        try:
+            result = state.comments.get(uid, video_id, limit, force)
+        except YtdlpError as exc:
+            return _json_error(str(exc), HTTPStatus.BAD_GATEWAY)
+        return _json_response(result.to_dict())
 
-            match = JOB_PATH_RE.match(path)
-            if match:
-                job_id = match.group(1)
-                try:
-                    job = state.downloads.cancel(job_id)
-                    self._send_json({"job": job})
-                except KeyError:
-                    self._send_error_json("Download not found", HTTPStatus.NOT_FOUND)
-                return
+    @app.get("/api/jobs")
+    def jobs():
+        uid = current_user_id()
+        rows = [_serialize_job(state, job) for job in state.downloads.list(uid)]
+        return _json_response(
+            {
+                "jobs": rows,
+                "active": state.downloads.active_count(uid),
+            }
+        )
 
-            self._send_error_json("Not found", HTTPStatus.NOT_FOUND)
+    @app.post("/api/download")
+    def download():
+        try:
+            payload = _json_body()
+        except ValueError as exc:
+            return _json_error(str(exc), HTTPStatus.BAD_REQUEST)
+        try:
+            job = state.downloads.create(
+                current_user_id(),
+                str(payload.get("video_id", "")),
+                str(payload.get("title", "")),
+                str(payload.get("channel", "")),
+                str(payload.get("thumbnail", "")),
+                str(payload.get("quality", "best")),
+            )
+        except (ValueError, YtdlpError) as exc:
+            return _json_error(str(exc), HTTPStatus.BAD_REQUEST)
+        return _json_response({"job": _serialize_job(state, job)}, HTTPStatus.CREATED)
 
-        def _handle_download(self, payload: dict[str, object]) -> None:
-            video_id = str(payload.get("video_id", ""))
-            quality = str(payload.get("quality", "best"))
-            title = str(payload.get("title", ""))
-            channel = str(payload.get("channel", ""))
-            thumbnail = str(payload.get("thumbnail", ""))
-            try:
-                job = state.downloads.create(
-                    video_id,
-                    title,
-                    channel,
-                    thumbnail,
-                    quality,
-                )
-            except (ValueError, YtdlpError) as exc:
-                self._send_error_json(str(exc), HTTPStatus.BAD_REQUEST)
-                return
-            self._send_json({"job": job}, HTTPStatus.CREATED)
+    @app.post("/api/download_playlist")
+    def download_playlist():
+        try:
+            payload = _json_body()
+        except ValueError as exc:
+            return _json_error(str(exc), HTTPStatus.BAD_REQUEST)
+        try:
+            job = state.downloads.create_playlist(
+                current_user_id(),
+                str(payload.get("playlist_id", "")),
+                str(payload.get("title", "")),
+                str(payload.get("channel", "")),
+                str(payload.get("quality", "best")),
+            )
+        except (ValueError, YtdlpError) as exc:
+            return _json_error(str(exc), HTTPStatus.BAD_REQUEST)
+        return _json_response({"job": _serialize_job(state, job)}, HTTPStatus.CREATED)
+
+    @app.post("/api/downloads/clear")
+    def clear_downloads():
+        state.downloads.clear_finished(current_user_id())
+        return _json_response({"ok": True})
+
+    @app.post("/api/jobs/<job_id>/cancel")
+    def cancel_job(job_id: str):
+        if not JOB_ID_RE.fullmatch(job_id):
+            return _json_error("Download not found", HTTPStatus.NOT_FOUND)
+        try:
+            job = state.downloads.cancel(current_user_id(), job_id)
+        except KeyError:
+            return _json_error("Download not found", HTTPStatus.NOT_FOUND)
+        return _json_response({"job": _serialize_job(state, job)})
+
+    @app.get("/api/files")
+    def files():
+        uid = current_user_id()
+        raw_files = state.list_downloads(uid)
+        files_payload = [_serialize_file(state, uid, item) for item in raw_files]
+        return _json_response(
+            {
+                "files": files_payload,
+                "count": len(files_payload),
+                "total_size": sum(int(item["size"]) for item in files_payload),
+            }
+        )
+
+    @app.post("/api/files/delete")
+    def delete_file():
+        try:
+            payload = _json_body()
+        except ValueError as exc:
+            return _json_error(str(exc), HTTPStatus.BAD_REQUEST)
+        target = payload.get("path")
+        if not isinstance(target, str):
+            return _json_error("Invalid file path", HTTPStatus.BAD_REQUEST)
+        try:
+            result = state.delete_download(current_user_id(), target)
+        except FileNotFoundError:
+            return _json_error("File not found", HTTPStatus.NOT_FOUND)
+        except (ValueError, OSError) as exc:
+            return _json_error(str(exc), HTTPStatus.BAD_REQUEST)
+        return _json_response(result)
+
+    @app.route("/files/<path:raw_path>", methods=["GET", "HEAD"])
+    def serve_download(raw_path: str):
+        expected_relative: str | None = None
+        if g.user is not None:
+            user_id = current_user_id()
+        else:
+            verified = verify_stream_token(config.secret_key, request.args.get("token", ""))
+            if verified is None:
+                return _json_error("Not found", HTTPStatus.NOT_FOUND)
+            user_id, expected_relative = verified
+        root = state._download_root(user_id)
+        candidate = _resolve_download_path(root, raw_path)
+        if candidate is None or not candidate.is_file():
+            return _json_error("Not found", HTTPStatus.NOT_FOUND)
+        relative = candidate.relative_to(root).as_posix()
+        if expected_relative is not None and relative != expected_relative:
+            return _json_error("Not found", HTTPStatus.NOT_FOUND)
+        return _file_response(candidate, head=request.method == "HEAD")
+
+    @app.errorhandler(413)
+    def too_large(_error):
+        return _json_error("Request body too large", HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+
+    @app.errorhandler(HTTPException)
+    def http_error(error: HTTPException):
+        if request.path.startswith(("/api/", "/files/")):
+            return _json_error(error.description or error.name, error.code or 500)
+        return error
+
+    return app, state
 
 
-    return Handler
+def build_server(config: AppConfig, db: Database | None = None):
+    from werkzeug.serving import make_server
 
-
-def build_server(config: AppConfig, auth: AuthSource) -> tuple[ThreadingHTTPServer, AppState]:
-    state = AppState(config, auth)
-    handler = create_handler(state)
-    server = ThreadingHTTPServer((config.host, config.port), handler)
-    server.daemon_threads = True
+    app, state = create_app(config, db)
+    server = make_server(config.host, config.port, app, threaded=True)
+    if not hasattr(server, "server_address"):
+        server.server_address = (server.host, server.port)
     return server, state

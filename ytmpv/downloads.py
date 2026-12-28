@@ -3,27 +3,64 @@ from __future__ import annotations
 import json
 import os
 import signal
+import socket
+import sqlite3
 import subprocess
 import threading
 import time
 import urllib.parse
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
-from .ytdlp import QUALITY_LABELS, Ytdlp, YtdlpError, clean_error, validate_playlist_id, validate_video_id
+from .auth import user_auth
+from .db import Database
+from .ytdlp import (
+    QUALITY_LABELS,
+    Ytdlp,
+    YtdlpError,
+    clean_error,
+    validate_playlist_id,
+    validate_video_id,
+)
+
+TERMINAL_STATUSES = {"completed", "failed", "cancelled"}
+JOB_COLUMNS = (
+    "id",
+    "user_id",
+    "kind",
+    "video_id",
+    "title",
+    "channel",
+    "thumbnail",
+    "quality",
+    "playlist_url",
+    "status",
+    "percent",
+    "downloaded_bytes",
+    "total_bytes",
+    "speed",
+    "eta",
+    "filename",
+    "error",
+    "warning",
+    "cancel_requested",
+    "created_at",
+    "updated_at",
+)
 
 
 @dataclass
 class Job:
     id: str
+    user_id: int
     video_id: str
     title: str
     channel: str
     thumbnail: str
     quality: str
-    kind: str = "video"  # video | playlist
+    kind: str = "video"
     playlist_url: str = ""
     status: str = "queued"
     percent: float = 0.0
@@ -34,17 +71,39 @@ class Job:
     filename: str = ""
     error: str = ""
     warning: str = ""
-    created_at: float = field(default_factory=time.time)
-    updated_at: float = field(default_factory=time.time)
-    cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
-    process: subprocess.Popen | None = field(default=None, repr=False)
-    download_dir: Path | None = field(default=None, repr=False)
+    cancel_requested: bool = False
+    created_at: float = 0.0
+    updated_at: float = 0.0
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row) -> "Job":
+        return cls(
+            id=str(row["id"]),
+            user_id=int(row["user_id"]),
+            kind=str(row["kind"]),
+            video_id=str(row["video_id"]),
+            title=str(row["title"]),
+            channel=str(row["channel"]),
+            thumbnail=str(row["thumbnail"]),
+            quality=str(row["quality"]),
+            playlist_url=str(row["playlist_url"]),
+            status=str(row["status"]),
+            percent=float(row["percent"]),
+            downloaded_bytes=row["downloaded_bytes"],
+            total_bytes=row["total_bytes"],
+            speed=row["speed"],
+            eta=row["eta"],
+            filename=str(row["filename"]),
+            error=str(row["error"]),
+            warning=str(row["warning"]),
+            cancel_requested=bool(row["cancel_requested"]),
+            created_at=float(row["created_at"]),
+            updated_at=float(row["updated_at"]),
+        )
 
     @property
     def stream_path(self) -> str:
-        if not self.filename or not self.download_dir:
-            return ""
-        return stream_path_for(self.filename, self.download_dir)
+        return stream_path_for_relative(self.filename)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -103,6 +162,15 @@ def parse_progress_line(line: str) -> dict[str, object] | None:
     return payload if isinstance(payload, dict) else None
 
 
+def stream_path_for_relative(relative: str | Path) -> str:
+    if not relative:
+        return ""
+    path = Path(relative)
+    if path.is_absolute() or any(part in {"", ".", ".."} for part in path.parts):
+        return ""
+    return "/files/" + urllib.parse.quote(path.as_posix(), safe="/")
+
+
 def stream_path_for(filename: str | Path, download_dir: Path) -> str:
     if not filename:
         return ""
@@ -112,141 +180,400 @@ def stream_path_for(filename: str | Path, download_dir: Path) -> str:
         relative = path.relative_to(root)
     except (OSError, RuntimeError, ValueError):
         return ""
-    if not relative.parts or any(part in {"", ".", ".."} for part in relative.parts):
-        return ""
-    return "/files/" + urllib.parse.quote(relative.as_posix(), safe="/")
+    return stream_path_for_relative(relative)
+
+
+def user_download_root(media_root: Path, user_id: int) -> Path:
+    return Path(media_root).expanduser().resolve() / "users" / str(int(user_id))
 
 
 class DownloadManager:
-    def __init__(self, ytdlp: Ytdlp, download_dir: Path) -> None:
-        self.ytdlp = ytdlp
-        self.download_dir = download_dir
-        self.jobs: dict[str, Job] = {}
-        self.lock = threading.RLock()
-        self.executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ytmpv-download")
+    """Database-backed job API used by the web process."""
+
+    def __init__(self, db: Database, ytdlp_bin: str, media_root: Path) -> None:
+        self.db = db
+        self.ytdlp_bin = ytdlp_bin
+        self.media_root = Path(media_root).expanduser().resolve()
+
+    def user_root(self, user_id: int) -> Path:
+        return user_download_root(self.media_root, user_id)
+
+    def _row_to_job(self, row: sqlite3.Row) -> Job:
+        return Job.from_row(row)
 
     def create(
         self,
+        user_id: int,
         video_id: str,
         title: str,
         channel: str,
         thumbnail: str,
         quality: str,
-    ) -> dict[str, object]:
+    ) -> Job:
         validate_video_id(video_id)
         if quality not in QUALITY_LABELS:
             raise ValueError(f"Unknown quality: {quality}")
+        now = time.time()
         job = Job(
             id=uuid.uuid4().hex[:12],
+            user_id=int(user_id),
             video_id=video_id,
             title=title.strip()[:500] or video_id,
             channel=channel.strip()[:300],
             thumbnail=thumbnail.strip()[:2000],
             quality=quality,
             kind="video",
-            download_dir=self.download_dir,
+            status="queued",
+            created_at=now,
+            updated_at=now,
         )
-        with self.lock:
-            self.jobs[job.id] = job
-        self.executor.submit(self._run, job)
-        return job.to_dict()
+        self._insert(job)
+        return job
 
     def create_playlist(
         self,
+        user_id: int,
         playlist_id: str,
         title: str,
         channel: str,
         quality: str,
-    ) -> dict[str, object]:
+    ) -> Job:
         validate_playlist_id(playlist_id)
         if quality not in QUALITY_LABELS:
             raise ValueError(f"Unknown quality: {quality}")
-        url = f"https://www.youtube.com/playlist?list={playlist_id}"
+        now = time.time()
         job = Job(
             id=uuid.uuid4().hex[:12],
+            user_id=int(user_id),
             video_id="",
             title=(title.strip()[:500] or "Playlist"),
             channel=channel.strip()[:300],
             thumbnail="",
             quality=quality,
             kind="playlist",
-            playlist_url=url,
-            download_dir=self.download_dir,
+            playlist_url=f"https://www.youtube.com/playlist?list={playlist_id}",
+            status="queued",
+            created_at=now,
+            updated_at=now,
         )
-        with self.lock:
-            self.jobs[job.id] = job
-        self.executor.submit(self._run, job)
-        return job.to_dict()
-
-    def list(self) -> list[dict[str, object]]:
-        with self.lock:
-            jobs = list(self.jobs.values())
-        jobs.sort(key=lambda job: job.created_at, reverse=True)
-        return [job.to_dict() for job in jobs]
-
-    def get(self, job_id: str) -> Job:
-        with self.lock:
-            job = self.jobs.get(job_id)
-        if not job:
-            raise KeyError("Download not found")
+        self._insert(job)
         return job
 
-    def cancel(self, job_id: str) -> dict[str, object]:
-        job = self.get(job_id)
-        job.cancel_event.set()
-        process = job.process
-        if process:
-            _signal_process_group(process, signal.SIGTERM)
-        job.updated_at = time.time()
-        return job.to_dict()
-
-    def clear_finished(self) -> None:
-        with self.lock:
-            finished = {
-                job_id
-                for job_id, job in self.jobs.items()
-                if job.status in {"completed", "failed", "cancelled"}
-            }
-            for job_id in finished:
-                self.jobs.pop(job_id, None)
-
-    def active_count(self) -> int:
-        with self.lock:
-            return sum(
-                1
-                for job in self.jobs.values()
-                if job.status in {"queued", "downloading", "processing"}
+    def _insert(self, job: Job) -> None:
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO download_jobs (
+                    id, user_id, kind, video_id, title, channel, thumbnail,
+                    quality, playlist_url, status, percent, downloaded_bytes,
+                    total_bytes, speed, eta, filename, error, warning,
+                    cancel_requested, worker_id, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    job.id,
+                    job.user_id,
+                    job.kind,
+                    job.video_id,
+                    job.title,
+                    job.channel,
+                    job.thumbnail,
+                    job.quality,
+                    job.playlist_url,
+                    job.status,
+                    job.percent,
+                    job.downloaded_bytes,
+                    job.total_bytes,
+                    job.speed,
+                    job.eta,
+                    job.filename,
+                    job.error,
+                    job.warning,
+                    int(job.cancel_requested),
+                    "",
+                    job.created_at,
+                    job.updated_at,
+                ),
             )
 
-    def _update(self, job: Job, **values: object) -> None:
-        with self.lock:
-            for key, value in values.items():
-                setattr(job, key, value)
-            job.updated_at = time.time()
+    def list(self, user_id: int) -> list[Job]:
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM download_jobs WHERE user_id = ? ORDER BY created_at DESC",
+                (int(user_id),),
+            ).fetchall()
+        return [self._row_to_job(row) for row in rows]
 
-    def _run(self, job: Job) -> None:
-        if job.cancel_event.is_set():
-            self._update(job, status="cancelled")
+    def get(self, user_id: int, job_id: str) -> Job:
+        with self.db.connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM download_jobs WHERE id = ? AND user_id = ?",
+                (job_id, int(user_id)),
+            ).fetchone()
+        if not row:
+            raise KeyError("Download not found")
+        return self._row_to_job(row)
+
+    def cancel(self, user_id: int, job_id: str) -> Job:
+        now = time.time()
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT status FROM download_jobs WHERE id = ? AND user_id = ?",
+                (job_id, int(user_id)),
+            ).fetchone()
+            if not row:
+                raise KeyError("Download not found")
+            status = str(row["status"])
+            if status == "queued":
+                conn.execute(
+                    """
+                    UPDATE download_jobs
+                    SET status = 'cancelled', cancel_requested = 1, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (now, job_id),
+                )
+            elif status in {"downloading", "processing"}:
+                conn.execute(
+                    "UPDATE download_jobs SET cancel_requested = 1, updated_at = ? WHERE id = ?",
+                    (now, job_id),
+                )
+            row = conn.execute(
+                "SELECT * FROM download_jobs WHERE id = ? AND user_id = ?",
+                (job_id, int(user_id)),
+            ).fetchone()
+        return self._row_to_job(row)
+
+    def clear_finished(self, user_id: int) -> None:
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                DELETE FROM download_jobs
+                WHERE user_id = ? AND status IN ('completed', 'failed', 'cancelled')
+                """,
+                (int(user_id),),
+            )
+
+    def active_count(self, user_id: int | None = None) -> int:
+        sql = "SELECT COUNT(*) AS count FROM download_jobs WHERE status IN ('queued', 'downloading', 'processing')"
+        params: tuple[object, ...] = ()
+        if user_id is not None:
+            sql += " AND user_id = ?"
+            params = (int(user_id),)
+        with self.db.connection() as conn:
+            row = conn.execute(sql, params).fetchone()
+        return int(row["count"]) if row else 0
+
+
+class DownloadWorker:
+    """Claims queued jobs from SQLite and runs yt-dlp subprocesses."""
+
+    def __init__(
+        self,
+        db: Database,
+        data_dir: Path,
+        media_root: Path,
+        ytdlp_bin: str = "yt-dlp",
+        max_workers: int = 2,
+        poll_interval: float = 0.5,
+    ) -> None:
+        self.db = db
+        self.data_dir = Path(data_dir).expanduser()
+        self.media_root = Path(media_root).expanduser().resolve()
+        self.ytdlp_bin = ytdlp_bin
+        self.max_workers = max(1, int(max_workers))
+        self.poll_interval = max(0.1, float(poll_interval))
+        self.worker_id = f"{socket.gethostname()}:{os.getpid()}"
+        self._active_lock = threading.Lock()
+        self._active_processes: set[subprocess.Popen] = set()
+
+    def _user_root(self, user_id: int) -> Path:
+        return user_download_root(self.media_root, user_id)
+
+    def _update(self, job_id: str, **fields: object) -> None:
+        allowed = {
+            "status",
+            "percent",
+            "downloaded_bytes",
+            "total_bytes",
+            "speed",
+            "eta",
+            "filename",
+            "error",
+            "warning",
+            "cancel_requested",
+        }
+        values = {key: value for key, value in fields.items() if key in allowed}
+        if not values:
             return
+        values["updated_at"] = time.time()
+        assignments = ", ".join(f"{key} = ?" for key in values)
+        params = list(values.values()) + [job_id]
+        with self.db.transaction() as conn:
+            conn.execute(
+                f"UPDATE download_jobs SET {assignments} WHERE id = ?",
+                params,
+            )
 
+    def _cancel_requested(self, job_id: str) -> bool:
+        with self.db.connection() as conn:
+            row = conn.execute(
+                "SELECT cancel_requested FROM download_jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+        return bool(row["cancel_requested"]) if row else True
+
+    def _recover_stale_jobs(self) -> None:
+        now = time.time()
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                UPDATE download_jobs
+                SET status = 'cancelled', updated_at = ?
+                WHERE status IN ('queued', 'downloading', 'processing')
+                  AND cancel_requested = 1
+                """,
+                (now,),
+            )
+            conn.execute(
+                """
+                UPDATE download_jobs
+                SET status = 'queued', worker_id = '', speed = NULL, eta = NULL, updated_at = ?
+                WHERE status IN ('downloading', 'processing')
+                """,
+                (now,),
+            )
+
+    def _claim_job(self) -> str | None:
+        now = time.time()
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                """
+                SELECT id FROM download_jobs
+                WHERE status = 'queued' AND cancel_requested = 0
+                ORDER BY created_at
+                LIMIT 1
+                """
+            ).fetchone()
+            if not row:
+                return None
+            job_id = str(row["id"])
+            updated = conn.execute(
+                """
+                UPDATE download_jobs
+                SET status = 'downloading', worker_id = ?, updated_at = ?
+                WHERE id = ? AND status = 'queued' AND cancel_requested = 0
+                """,
+                (self.worker_id, now, job_id),
+            )
+            if updated.rowcount != 1:
+                return None
+        return job_id
+
+    def _watch_cancel(self, job_id: str, process: subprocess.Popen) -> None:
+        while process.poll() is None:
+            try:
+                with self.db.connection() as conn:
+                    row = conn.execute(
+                        "SELECT cancel_requested FROM download_jobs WHERE id = ?",
+                        (job_id,),
+                    ).fetchone()
+                if row is None or row["cancel_requested"]:
+                    _signal_process_group(process, signal.SIGTERM)
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        _signal_process_group(process, signal.SIGKILL)
+                    return
+            except sqlite3.Error:
+                pass
+            time.sleep(0.5)
+
+    def _fail(self, job_id: str, message: str) -> None:
+        self._update(
+            job_id,
+            status="failed",
+            error=message[:500],
+            speed=None,
+            eta=None,
+        )
+
+    def _mark_cancelled(self, job_id: str) -> None:
+        self._update(
+            job_id,
+            status="cancelled",
+            percent=0.0,
+            speed=None,
+            eta=None,
+        )
+
+    def _find_output(self, root: Path, video_id: str) -> str | None:
+        root = root.resolve()
         try:
-            self.download_dir.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            self._update(job, status="failed", error=f"Could not create download directory: {exc}")
+            entries = list(root.iterdir())
+        except OSError:
+            return None
+        candidates: list[tuple[float, Path]] = []
+        for path in entries:
+            if f"[{video_id}]" not in path.name or path.name.endswith((".part", ".ytdl")):
+                continue
+            try:
+                resolved = path.resolve()
+                if resolved.parent != root or not resolved.is_file():
+                    continue
+                candidates.append((resolved.stat().st_mtime, resolved))
+            except (OSError, RuntimeError):
+                continue
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        return candidates[0][1].relative_to(root).as_posix()
+
+    def _resolve_output(self, root: Path, filepath: str, video_id: str) -> str | None:
+        root = root.resolve()
+        if filepath:
+            try:
+                candidate = Path(filepath)
+                if not candidate.is_absolute():
+                    candidate = root / candidate
+                resolved = candidate.resolve()
+                if resolved.is_file() and resolved.parent == root:
+                    return resolved.relative_to(root).as_posix()
+            except (OSError, RuntimeError):
+                pass
+        return self._find_output(root, video_id)
+
+    def _run_job(self, job_id: str) -> None:
+        with self.db.connection() as conn:
+            row = conn.execute("SELECT * FROM download_jobs WHERE id = ?", (job_id,)).fetchone()
+        if not row:
             return
+        job = Job.from_row(row)
+        if job.cancel_requested:
+            self._mark_cancelled(job_id)
+            return
+
+        root = self._user_root(job.user_id)
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self._fail(job_id, f"Could not create download directory: {exc}")
+            return
+
+        ytdlp = Ytdlp(self.ytdlp_bin, user_auth(self.data_dir, job.user_id))
         try:
             if job.kind == "playlist":
-                command = self.ytdlp.download_playlist_command(
-                    job.playlist_url, job.quality, self.download_dir
+                command = ytdlp.download_playlist_command(
+                    job.playlist_url, job.quality, root
                 )
             else:
-                command = self.ytdlp.download_command(job.video_id, job.quality, self.download_dir)
+                command = ytdlp.download_command(job.video_id, job.quality, root)
         except Exception as exc:
-            self._update(job, status="failed", error=str(exc))
+            self._fail(job_id, str(exc))
             return
-        self._update(job, status="downloading")
-        output_lines: list[str] = []
-        filepath = ""
+
+        if self._cancel_requested(job_id):
+            self._mark_cancelled(job_id)
+            return
 
         try:
             process = subprocess.Popen(
@@ -261,11 +588,21 @@ class DownloadManager:
                 start_new_session=True,
             )
         except OSError as exc:
-            self._update(job, status="failed", error=f"Could not start yt-dlp: {exc}")
+            self._fail(job_id, f"Could not start yt-dlp: {exc}")
             return
 
-        self._update(job, process=process)
+        with self._active_lock:
+            self._active_processes.add(process)
+        monitor = threading.Thread(
+            target=self._watch_cancel,
+            args=(job_id, process),
+            daemon=True,
+        )
+        monitor.start()
 
+        output_lines: list[str] = []
+        filepath = ""
+        last_update = 0.0
         try:
             assert process.stdout is not None
             for raw_line in process.stdout:
@@ -289,98 +626,94 @@ class DownloadManager:
                         downloaded = payload.get("downloaded_bytes") or 0
                         total = payload.get("total_bytes") or payload.get("total_bytes_estimate") or 0
                         percent = (float(downloaded) / float(total) * 100) if total else job.percent
-                    self._update(
-                        job,
-                        percent=max(0.0, min(100.0, percent)),
-                        downloaded_bytes=payload.get("downloaded_bytes"),
-                        total_bytes=payload.get("total_bytes") or payload.get("total_bytes_estimate"),
-                        speed=payload.get("speed"),
-                        eta=payload.get("eta"),
-                    )
+                    now = time.time()
+                    if now - last_update >= 1.0:
+                        self._update(
+                            job_id,
+                            percent=max(0.0, min(100.0, percent)),
+                            downloaded_bytes=payload.get("downloaded_bytes"),
+                            total_bytes=payload.get("total_bytes") or payload.get("total_bytes_estimate"),
+                            speed=payload.get("speed"),
+                            eta=payload.get("eta"),
+                        )
+                        last_update = now
                 elif status == "finished":
-                    self._update(job, percent=100.0, eta=0)
+                    self._update(job_id, percent=100.0, eta=0)
 
             returncode = process.wait()
         except Exception as exc:
             _signal_process_group(process, signal.SIGKILL)
-            if not job.cancel_event.is_set():
-                self._update(job, status="failed", error=f"Download process failed: {exc}")
+            if not self._cancel_requested(job_id):
+                self._fail(job_id, f"Download process failed: {exc}")
             return
         finally:
-            if job.cancel_event.is_set() and process.poll() is None:
-                _signal_process_group(process, signal.SIGKILL)
+            with self._active_lock:
+                self._active_processes.discard(process)
 
-        if job.cancel_event.is_set():
-            self._update(job, status="cancelled", percent=0.0, speed=None, eta=None)
+        if self._cancel_requested(job_id):
+            self._mark_cancelled(job_id)
             return
 
         if returncode != 0:
-            message = clean_error("\n".join(output_lines), "Download failed")
-            self._update(job, status="failed", error=message, speed=None, eta=None)
+            self._fail(job_id, clean_error("\n".join(output_lines), "Download failed"))
             return
 
-        final_path = None
-        if job.kind != "playlist":
-            if filepath and Path(filepath).is_file():
-                final_path = Path(filepath)
-            else:
-                final_path = self._find_output(job.video_id)
-
-        if job.kind != "playlist" and final_path is None:
+        if job.kind == "playlist":
             self._update(
-                job,
-                status="failed",
-                error="Download finished but the output file could not be located",
+                job_id,
+                status="completed",
+                filename="",
+                percent=100.0,
                 speed=None,
-                eta=None,
+                eta=0,
             )
             return
 
+        final = self._resolve_output(root, filepath, job.video_id)
+        if not final:
+            self._fail(job_id, "Download finished but the output file could not be located")
+            return
         self._update(
-            job,
+            job_id,
             status="completed",
-            filename=str(final_path) if final_path else "",
+            filename=final,
             percent=100.0,
             speed=None,
             eta=0,
         )
 
-    def _find_output(self, video_id: str) -> Path | None:
-        try:
-            root = self.download_dir.expanduser().resolve()
-            entries = list(root.iterdir())
-        except OSError:
-            return None
-        files: list[tuple[float, Path]] = []
-        for path in entries:
-            if f"[{video_id}]" not in path.name or path.name.endswith(".part"):
-                continue
-            try:
-                resolved = path.resolve()
-                if resolved.parent != root or not resolved.is_file():
-                    continue
-                files.append((resolved.stat().st_mtime, resolved))
-            except (OSError, RuntimeError):
-                continue
-        if not files:
-            return None
-        files.sort(key=lambda item: item[0], reverse=True)
-        return files[0][1]
+    def stop(self) -> None:
+        with self._active_lock:
+            processes = list(self._active_processes)
+        for process in processes:
+            _signal_process_group(process, signal.SIGTERM)
 
-    def shutdown(self) -> None:
-        with self.lock:
-            jobs = list(self.jobs.values())
-        for job in jobs:
-            if job.process and job.process.poll() is None:
-                job.cancel_event.set()
-                _signal_process_group(job.process, signal.SIGTERM)
-        self.executor.shutdown(wait=False, cancel_futures=True)
+    def run_forever(self, stop_event: threading.Event | None = None) -> None:
+        stop = stop_event or threading.Event()
+        self._recover_stale_jobs()
+        executor = ThreadPoolExecutor(max_workers=self.max_workers, thread_name_prefix="ytmpv-worker")
+        futures: set = set()
+        try:
+            while not stop.is_set():
+                futures = {future for future in futures if not future.done()}
+                while len(futures) < self.max_workers:
+                    job_id = self._claim_job()
+                    if not job_id:
+                        break
+                    futures.add(executor.submit(self._run_job, job_id))
+                stop.wait(self.poll_interval)
+        finally:
+            self.stop()
+            executor.shutdown(wait=True, cancel_futures=True)
 
 
 __all__ = [
     "DownloadManager",
+    "DownloadWorker",
     "Job",
     "YtdlpError",
     "parse_progress_line",
     "stream_path_for",
+    "stream_path_for_relative",
+    "user_download_root",
 ]

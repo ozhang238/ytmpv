@@ -25,8 +25,22 @@ function showToast(message, kind = "") {
     setTimeout(() => toast.remove(), 220);
   }, 4200);
 }
+function csrfToken() {
+  const prefix = "ytmpv_csrf=";
+  const entry = document.cookie.split("; ").find((row) => row.startsWith(prefix));
+  return entry ? decodeURIComponent(entry.slice(prefix.length)) : "";
+}
 async function api(path, options = {}) {
-  const res = await fetch(path, options);
+  const config = { ...options };
+  config.headers = { ...(options.headers || {}) };
+  if (config.body) config.headers["Content-Type"] = "application/json";
+  const method = (config.method || "GET").toUpperCase();
+  if (!["GET", "HEAD", "OPTIONS"].includes(method)) {
+    const token = csrfToken();
+    if (token) config.headers["X-CSRF-Token"] = token;
+  }
+  const res = await fetch(path, config);
+  if (res.status === 401) { window.location.href = "/login"; throw new Error("Authentication required"); }
   let data = null;
   try { data = await res.json(); } catch { data = null; }
   if (!res.ok) throw new Error((data && data.error) || `Request failed (${res.status})`);
@@ -140,6 +154,7 @@ async function loadMore() {
   btn.disabled = true;
   try {
     const res = await fetch(`/api/playlist?list=${encodeURIComponent(playlistId)}&offset=${nextOffset}&limit=50`);
+    if (res.status === 401) { window.location.href = "/login"; throw new Error("Authentication required"); }
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || "Failed");
     videos = videos.concat(data.videos || []);
@@ -165,6 +180,7 @@ async function init() {
   }
   try {
     const res = await fetch(`/api/playlist?list=${encodeURIComponent(playlistId)}&limit=50&offset=0`);
+    if (res.status === 401) { window.location.href = "/login"; throw new Error("Authentication required"); }
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || "Failed to load playlist");
     videos = data.videos || [];
@@ -179,7 +195,7 @@ async function init() {
     $("#downloadPlaylistBtn").hidden = false;
     $("#downloadPlaylistBtn").onclick = async () => {
       try {
-        await api("/api/download_playlist",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({playlist_id:playlistId,title:playlistTitle,channel:"",quality:"best"})});
+        await api("/api/download_playlist",{method:"POST",body:JSON.stringify({playlist_id:playlistId,title:playlistTitle,channel:"",quality:"best"})});
         showToast("Playlist download started","success");
       } catch (e) { showToast(e.message,"error"); }
     };

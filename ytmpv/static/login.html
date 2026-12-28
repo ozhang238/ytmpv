@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Sign in · ytmpv</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/style.css?v=20261227-2">
+  <script src="/static/login.js?v=20261227-2" defer></script>
+</head>
+<body class="auth-body">
+  <main class="auth-main">
+    <section class="auth-card">
+      <div class="brand auth-brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5L8 5.5Z"/></svg>
+        </span>
+        <span class="brand-name">ytmpv</span>
+      </div>
+      <h1>Sign in</h1>
+      <p class="auth-sub">Use your household account to access feeds and downloads.</p>
+      <div class="notice auth-error" id="loginError" hidden></div>
+      <form class="auth-form" id="loginForm">
+        <label>
+          <span>Username</span>
+          <input id="loginUsername" name="username" autocomplete="username" required autofocus>
+        </label>
+        <label>
+          <span>Password</span>
+          <input id="loginPassword" name="password" type="password" autocomplete="current-password" required>
+        </label>
+        <button class="auth-submit" id="loginSubmit" type="submit">Sign in</button>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

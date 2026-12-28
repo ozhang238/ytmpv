@@ -101,13 +101,28 @@ const elements = {
 
 let browserTrigger = null;
 
+function csrfToken() {
+  const prefix = "ytmpv_csrf=";
+  const entry = document.cookie.split("; ").find((row) => row.startsWith(prefix));
+  return entry ? decodeURIComponent(entry.slice(prefix.length)) : "";
+}
+
 async function api(path, options = {}) {
   const config = { ...options };
   config.headers = { ...(options.headers || {}) };
   if (config.body) {
     config.headers["Content-Type"] = "application/json";
   }
+  const method = (config.method || "GET").toUpperCase();
+  if (!["GET", "HEAD", "OPTIONS"].includes(method)) {
+    const token = csrfToken();
+    if (token) config.headers["X-CSRF-Token"] = token;
+  }
   const response = await fetch(path, config);
+  if (response.status === 401) {
+    window.location.href = "/login";
+    throw new Error("Authentication required");
+  }
   let data = null;
   try {
     data = await response.json();
@@ -1030,13 +1045,14 @@ function jobStatusClass(status) {
 }
 
 function absoluteStreamUrl(job) {
-  if (!job || !job.stream_path) return "";
-  return new URL(job.stream_path, window.location.origin).toString();
+  if (!job || (!job.stream_url && !job.stream_path)) return "";
+  return new URL(job.stream_url || job.stream_path, window.location.origin).toString();
 }
 
 function protocolPlayerUrl(job) {
   const url = new URL("ytmpv://play");
   url.searchParams.set("path", job.stream_path);
+  if (job.stream_token) url.searchParams.set("token", job.stream_token);
   if (job.title) url.searchParams.set("title", job.title);
   return url.toString();
 }

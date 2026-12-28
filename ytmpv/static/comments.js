@@ -52,13 +52,28 @@ const elements = {
   toasts: $("#toasts"),
 };
 
+function csrfToken() {
+  const prefix = "ytmpv_csrf=";
+  const entry = document.cookie.split("; ").find((row) => row.startsWith(prefix));
+  return entry ? decodeURIComponent(entry.slice(prefix.length)) : "";
+}
+
 async function api(path, options = {}) {
   const config = { ...options };
   config.headers = { ...(options.headers || {}) };
   if (config.body) {
     config.headers["Content-Type"] = "application/json";
   }
+  const method = (config.method || "GET").toUpperCase();
+  if (!["GET", "HEAD", "OPTIONS"].includes(method)) {
+    const token = csrfToken();
+    if (token) config.headers["X-CSRF-Token"] = token;
+  }
   const response = await fetch(path, config);
+  if (response.status === 401) {
+    window.location.href = "/login";
+    throw new Error("Authentication required");
+  }
   let data = null;
   try {
     data = await response.json();

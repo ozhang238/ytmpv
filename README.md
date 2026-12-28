@@ -2,112 +2,154 @@
 
 A small headless web app for browsing your personalized YouTube home, subscription, Watch Later, and Favorites feeds, downloading videos with `yt-dlp` on a server, and streaming finished files to a local `mpv` player over HTTP.
 
-It is designed for a home server with a large media disk: ytmpv runs there with no display, audio device, browser, or MPV installation, stores downloads under `/media/Youtube`, and exposes finished files through a Range-capable `/files/...` endpoint. On the desktop, the UI stays in the browser and a small registered `ytmpv://` protocol handler launches local `mpv` with the server stream URL. No `/media` or NFS mount is required on the client.
-
-Everything is Python stdlib-only on the server; there is no account system, database, cloud service, or Python package dependency.
+It is designed for a household server with a large media disk: ytmpv runs there with no display, audio device, browser, or MPV installation, stores downloads per user, and exposes finished files through a Range-capable `/files/...` endpoint. On the desktop, the UI stays in the browser and a small registered `ytmpv://` protocol handler launches local `mpv` with a signed server stream URL. No `/media` or NFS mount is required on the client.
 
 ## Features
 
+- Local household accounts with Argon2id passwords, database-backed sessions, CSRF protection, and login throttling.
+- Per-user YouTube cookie sessions, feeds, comments, subscriptions, search, download queues, and files.
 - Personalized YouTube **Home**, **Subscriptions**, **Watch Later**, and **Favorites** feeds, plus channel uploads, channel playlists, playlist pages, search, and comments.
-- Cookie-file authentication only: a Netscape `cookies.txt` exported from a signed-in browser session.
-- Thumbnail cards with title, channel, duration, live indicators, sorting, grouping, filtering, and pagination.
-- Comments pages with nested, collapsible reply threads fetched through `yt-dlp`.
 - Download quality from best available down to 360p, or extract MP3 audio. Playlists download into their own folders.
 - Live download progress with speed, ETA, cancellation, and a downloads drawer.
-- Download management page at `/downloads` lists finished files on disk (including playlist folders) with **Open**, **Play in mpv**, and **Delete** actions.
+- Download management page at `/downloads` lists the current user's finished files (including playlist folders) with **Open**, **Play in mpv**, and **Delete** actions.
+- Settings page at `/settings` for uploading or removing the current user's YouTube cookies and signing out.
 - Finished downloads get stable stream paths based on their filename, not an ephemeral job ID, so links remain valid across server restarts.
+- Settings for sessions, feeds and caches are scoped per user. Signed stream URLs let external `mpv` fetch files without exposing the browser session.
 - File streaming at `/files/<url-encoded relative path>` with `GET` and `HEAD`, `Accept-Ranges: bytes`, `206 Partial Content`, `416 Range Not Satisfiable`, chunked transfer, and MIME types suitable for `mpv`.
-- Path confinement: only regular files inside the configured download directory are served; traversal and symlink escapes are rejected.
-- Main UI **Watch** opens YouTube's embedded player in the browser. Finished downloads have **Play in mpv** (launches local `mpv` through the `ytmpv://` handler) and **Copy URL** controls.
-- No Node.js, no build step, and no Python third-party packages.
+- Path confinement: only regular files inside the current user's download directory are served; traversal and symlink escapes are rejected.
+- No Node.js, no build step, and no frontend framework.
 
 ## Requirements
 
 Server:
 
 - Python 3.10 or newer
+- [`Flask`](https://flask.palletsprojects.com/) and [`Waitress`](https://docs.pylonsproject.org/projects/waitress/)
+- [`argon2-cffi`](https://argon2-cffi.readthedocs.io/)
 - [`yt-dlp`](https://github.com/yt-dlp/yt-dlp)
 - `ffmpeg` for merging high-quality video/audio streams and MP3 extraction
-- A writable downloads directory, e.g. `/media/Youtube`
-- A Netscape-format cookie file exported from a signed-in YouTube session
+- A writable media download directory, e.g. `/media/Youtube`
+- A writable app data directory, e.g. `/var/lib/ytmpv`, containing SQLite state and per-user cookie files
 
-The server does **not** need a display, audio device, browser, `xdg-open`, or `mpv`.
+In the NixOS configuration these Python dependencies, `yt-dlp`, `ffmpeg`, and `deno` are packaged by the ytmpv module.
 
 Desktop client for **Play in mpv**:
 
 - `mpv`
 - The `ytmpv-player` protocol handler registered for `x-scheme-handler/ytmpv` (managed in `~/nixconf`)
 
-## Cookies
+## Run locally
 
-Authentication is cookie-file only. Export cookies on a machine where you are signed in to YouTube (for example your Zen profile):
+Create an admin account first. The CLI reads the password from the terminal or from stdin with `--password-stdin`:
+
+```sh
+python3 -m ytmpv user add admin --admin --data-dir ./data --download-dir ./media
+```
+
+Start the web server and the download worker as separate processes:
+
+```sh
+export YTMPV_SECRET_KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')"
+
+python3 -m ytmpv serve \
+  --host 127.0.0.1 \
+  --port 8765 \
+  --download-dir ./media \
+  --data-dir ./data
+
+python3 -m ytmpv worker \
+  --download-dir ./media \
+  --data-dir ./data \
+  --max-workers 2
+```
+
+Open `http://127.0.0.1:8765/`, sign in as `admin`, then upload a Netscape `cookies.txt` under **Settings**. For local plain-HTTP development add `--no-secure-cookies` to `serve`; production behind Tailscale Serve should keep secure cookies enabled.
+
+The web server creates a random `secret_key` file in the data directory if `YTMPV_SECRET_KEY` is not set.
+
+## Accounts and cookie files
+
+User management commands:
+
+```sh
+python3 -m ytmpv user add USERNAME [--admin] [--password-stdin]
+python3 -m ytmpv user set-password USERNAME [--password-stdin]
+python3 -m ytmpv user list
+python3 -m ytmpv user disable USERNAME
+python3 -m ytmpv user enable USERNAME
+python3 -m ytmpv user import-cookies USERNAME FILE
+```
+
+Each user's YouTube cookies are stored under:
+
+```text
+<data-dir>/users/<user-id>/cookies.txt   # mode 0600, directory 0700
+```
+
+Export cookies on a machine where you are signed in to YouTube:
 
 ```sh
 yt-dlp \
-  --cookies-from-browser 'firefox:/home/ozhang/.config/zen/vd6sfp5t.Default Profile' \
-  --cookies /tmp/opencode/cookies.txt \
+  --cookies-from-browser 'firefox:/path/to/browser/profile' \
+  --cookies /tmp/cookies.txt \
   --simulate --flat-playlist \
   'https://www.youtube.com/feed/subscriptions'
-install -m 0600 /tmp/opencode/cookies.txt /tmp/opencode/cookies.private.txt
-rm -f /tmp/opencode/cookies.txt
 ```
 
-Copy the resulting file to the server without adding it to Git or the Nix store, for example:
+Upload the resulting `cookies.txt` through **Settings** in the web UI, or import it on the server with `user import-cookies`. Never commit cookie files to Git or put them in the Nix store.
 
-```sh
-install -m 0600 /tmp/opencode/cookies.private.txt ~/.config/ytmpv/cookies.txt
-```
-
-On the NixOS server the systemd service runs as `ozhang` and reads `/home/ozhang/.config/ytmpv/cookies.txt`. Keep the file mode `0600`, and never commit it to `~/nixconf` or `~/Projects/ytmpv`.
-
-The app resolves the cookie file in this order:
-
-1. `--cookies FILE`
-2. `YTMPV_COOKIES`
-3. `~/.config/ytmpv/cookies.txt`
-4. `~/.local/share/ytmpv/cookies.txt`
-
-Refresh the file when feeds become empty or downloads start failing because the YouTube session expired.
-
-## Run
-
-From the repository:
-
-```sh
-python3 -m ytmpv \
-  --host 127.0.0.1 \
-  --port 8765 \
-  --download-dir /media/Youtube
-```
-
-The bundled launcher works the same way:
-
-```sh
-./bin/ytmpv
-```
-
-The server binds to `127.0.0.1:8765` by default. It can be published privately through Tailscale Serve over HTTPS (for example at `https://<server>.<tailnet>.ts.net:8443`); the LAN/tailnet firewall does not expose the raw port.
+If a user has no cookies configured, personalized feeds will be empty with a warning. Cookie files are per-user; one user's login is never used for another user's feeds or downloads.
 
 ## Options
+
+`serve`:
 
 ```text
 --host HOST                     Bind address (default: 127.0.0.1)
 --port PORT                     HTTP port (default: 8765)
---download-dir DIR              Download directory (default: ~/Downloads/ytmpv)
---cookies FILE                  Netscape cookies.txt file
+--download-dir DIR              Base media directory (default: ~/Downloads/ytmpv)
+--data-dir DIR                  Database/cookie directory (default: ~/.local/share/ytmpv)
 --yt-dlp PATH                   yt-dlp executable
 --feed-limit N                  Maximum videos per feed (default: 50, max: 100)
+--no-secure-cookies             Allow session cookies over plain HTTP (local development)
 --version                       Print the version
 ```
 
-Environment equivalents: `YTMPV_HOST`, `YTMPV_PORT`, `YTMPV_DOWNLOAD_DIR`, `YTMPV_YTDLP`, `YTMPV_FEED_LIMIT`, `YTMPV_COOKIES`.
+`worker`:
+
+```text
+--download-dir DIR              Base media directory
+--data-dir DIR                  Database/cookie directory
+--yt-dlp PATH                   yt-dlp executable
+--max-workers N                 Maximum concurrent downloads (default: 2)
+--poll-interval SECONDS         Queue poll interval (default: 0.5)
+```
+
+Environment equivalents: `YTMPV_HOST`, `YTMPV_PORT`, `YTMPV_DOWNLOAD_DIR`, `YTMPV_DATA_DIR`, `YTMPV_YTDLP`, `YTMPV_FEED_LIMIT`, `YTMPV_WORKERS`, `YTMPV_SECRET_KEY`.
+
+## Storage layout
+
+```text
+<data-dir>/
+├── ytmpv.sqlite                 # users, sessions, download jobs
+├── secret_key                   # fallback session/signing secret if env unset
+└── users/<user-id>/cookies.txt  # per-user YouTube cookie file, mode 0600
+
+<download-dir>/
+└── users/<user-id>/
+    ├── Some Video [abc123].mkv
+    └── Playlist Name/
+        └── 001 - Track [abc123].mp3
+```
+
+`/api/jobs`, `/api/files`, `/api/download`, `/api/download_playlist`, `/api/jobs/*/cancel`, and `/api/files/delete` are all scoped to the signed-in user. A user cannot read, cancel, or delete another user's jobs or files.
 
 ## Streaming and playback
 
 Finished single-video downloads are exposed at:
 
 ```text
-/files/<url-encoded relative path under the download directory>
+/files/<url-encoded relative path under the user's download directory>
 ```
 
 Examples:
@@ -117,14 +159,19 @@ Examples:
 /files/A%20Playlist/001%20-%20Track%20%5Babc123%5D.mp3
 ```
 
-`GET` without a range returns `200 OK`. `HEAD` returns headers only. A valid single `Range` request returns `206 Partial Content`, `Content-Range`, and the requested bytes; unsatisfiable or malformed ranges return `416` with `Content-Range: bytes */<size>`. The endpoint validates the decoded path, resolves symlinks, and rejects anything outside the download directory.
+`GET` without a range returns `200 OK`. `HEAD` returns headers only. A valid single `Range` request returns `206 Partial Content`, `Content-Range`, and the requested bytes; unsatisfiable or malformed ranges return `416` with `Content-Range: bytes */<size>`.
+
+File requests require either:
+
+- a valid browser session cookie, or
+- a short-lived signed token (`?token=...`) generated by the server for that user and path.
 
 ### Protocol handler
 
-Clicking **Play in mpv** in the downloads drawer opens a custom URL like:
+Clicking **Play in mpv** in the downloads drawer or downloads page opens a custom URL like:
 
 ```text
-ytmpv://play?path=%2Ffiles%2FMy%20Video%20%5Babc123%5D.mkv&title=My%20Video
+ytmpv://play?path=%2Ffiles%2FMy%20Video%20%5Babc123%5D.mkv&token=...&title=My%20Video
 ```
 
 The desktop handler is intentionally strict:
@@ -132,42 +179,54 @@ The desktop handler is intentionally strict:
 - Only the `ytmpv` scheme and `play` host/action are accepted.
 - The `path` must be a relative path beginning with `/files/`, with no `..`, `.`, control characters, backslashes, or query/fragment injection.
 - The path segments are normalized and percent-encoded before building the stream URL.
+- The `token` is optional and allowed only as a base64url token.
 - The origin is fixed to the server base URL configured in the handler (in the NixOS deployment, rendered at runtime to `/run/secrets/rendered/ytmpv-base-url`); the handler never accepts arbitrary hosts, `file://` URLs, or local filesystem paths.
 - The handler launches `mpv` detached with the validated HTTPS stream URL and title.
 
-**Copy URL** copies the absolute stream URL using `window.location.origin`, so it works whether the UI was opened through Tailscale HTTPS or another trusted origin.
+**Copy URL** copies an absolute signed stream URL using the current origin.
 
 ## How it works
 
-- Feeds come from YouTube's feed/playlist/channel endpoints through `yt-dlp` using the configured cookie file.
-- yt-dlp receives `--cookies <file>` for feeds, subscriptions, comments, and downloads.
-- Downloads run in background workers, two at a time, with progress parsed from yt-dlp's JSON progress output.
-- Single-video jobs record the finished file path and derive `stream_path` from its path relative to the download directory. Playlist downloads land in per-playlist folders; their individual files are still reachable directly through `/files/...`.
-- Feed results are cached for five minutes per feed/page; the refresh button forces a new request.
-- Pagination uses `offset` and `--playlist-start`, so **Load more** fetches the next page instead of re-fetching from the beginning.
+- The web process handles authentication, feeds/search/comments requests, file listing/deletion/streaming, and API calls.
+- A separate worker process polls the SQLite job table, runs `yt-dlp`, updates progress, and stores the output path when a download finishes.
+- Feed, comment, and subscription caches live in the web process and are keyed by user ID. They are cleared on restart.
+- Jobs survive web restarts; a worker restart requeues interrupted jobs and downloads continue with `yt-dlp --continue`.
+- Downloads run two workers at a time by default, with cancellation delivered to the whole `yt-dlp` process group.
+- Single-video jobs record the final file path emitted after merging; playlist downloads land in per-playlist folders.
 - The browser player uses YouTube's embedded player; **Watch** opens it. **Download** queues the video on the server.
-- There is no `/api/stream`, `/api/downloads/open`, or server-side MPV mode. The server never needs to open files or spawn a player.
+- There is no server-side MPV mode; the desktop protocol handler launches local `mpv` with a signed HTTPS URL.
 
 ## NixOS deployment in `~/nixconf`
 
-- `modules/features/media/ytmpv-server.nix` builds ytmpv from the local `~/Projects/ytmpv` path input and runs it on Asa as `ozhang` on `127.0.0.1:8765`, with `--download-dir /media/Youtube`, `RequiresMountsFor=/media/Youtube`, and a Tailscale Serve publisher on HTTPS port `8443`. Port `443` remains Vaultwarden.
-- `modules/features/desktop/ytmpv-client.nix` installs the `ytmpv-player` handler script and Hjem desktop entry on the desktop client and registers `x-scheme-handler/ytmpv` via `xdg.mime`.
-- The Asa service expects `/home/ozhang/.config/ytmpv/cookies.txt`; the directory is created by tmpfiles but the cookie file must be copied there manually with mode `0600`.
+- `modules/features/media/ytmpv-server.nix` packages ytmpv with Flask, Waitress, and argon2-cffi, runs `ytmpv.service` on `127.0.0.1:8765`, and runs `ytmpv-worker.service` for downloads.
+- The service runs as the dedicated `ytmpv` system user. State lives in `/var/lib/ytmpv`; user files live under `/media/Youtube/users/<id>`.
+- `ytmpv_secret_key` is stored in `secrets/asa.yaml` and rendered to `/run/secrets/rendered/ytmpv.env`; it is never in the Nix store.
+- Tailscale Serve publishes the web UI over HTTPS on port `8443`.
+- `modules/features/desktop/ytmpv-client.nix` installs the `ytmpv-player` handler script and desktop entry and registers `x-scheme-handler/ytmpv` via `xdg.mime`.
+
+### Migrating the old single-user deployment
+
+Before first activation, create the admin user, move old downloads into that user's directory, and import the existing cookie file. Run these as root on Asa after `ytmpv` services are installed, or adapt paths as needed:
+
+```sh
+sudo install -d -o ytmpv -g ytmpv -m 0700 /var/lib/ytmpv /media/Youtube/users/1
+sudo -u ytmpv ytmpv user add admin --admin --data-dir /var/lib/ytmpv
+# Move existing downloads (everything except the new users/ directory):
+sudo find /media/Youtube -mindepth 1 -maxdepth 1 ! -name users -exec mv {} /media/Youtube/users/1/ \;
+sudo chown -R ytmpv:ytmpv /media/Youtube/users/1
+# Import the old cookie file, or upload it in Settings after signing in:
+sudo -u ytmpv ytmpv user import-cookies admin /path/to/cookies.txt --data-dir /var/lib/ytmpv
+```
+
+The old `ytmpv_sync.sh` SSH cookie-copy helper has been removed in favor of per-user cookie uploads.
 
 ## Notes and limitations
 
-- ytmpv has no authentication. Keep it bound to loopback and publish it only through Tailscale Serve; do not expose it to untrusted networks.
-- Personalized feeds depend on a valid cookie file. If a feed is empty, re-export the cookies from a signed-in session and refresh.
-- Feed metadata from yt-dlp's flat extraction does not include view counts or exact publish dates, so those sorts are not offered.
-- Watch Later entries do not expose per-video added timestamps, so last-added ordering relies on YouTube's playlist order.
+- ytmpv remains intended for a tailnet/household deployment. Tailscale provides network access control, and local accounts separate users and their YouTube credentials.
+- There is no public signup, password reset email, MFA, or admin web UI yet; manage accounts with the CLI on the server.
+- Personalized feeds depend on each user's cookie file. If a feed is empty, re-export and upload fresh cookies.
+- Download directory quotas and an admin UI for monitoring all users are not implemented yet.
 - Comments load on demand and can take several seconds for popular videos; reply threads are collapsed until expanded and capped at 1000 comments.
 - The embedded browser player depends on the video allowing embedding.
 - Playlist job entries do not have a single file to stream; open the playlist folder files directly or download individual videos for one-click playback.
 - YouTube changes frequently; keep `yt-dlp` up to date if feeds or downloads break.
-- Downloading may be subject to YouTube's terms of service and the rights of content owners. Use it for content you are permitted to download.
-
-## Tests
-
-```sh
-python3 -m unittest discover -s tests -v
-```

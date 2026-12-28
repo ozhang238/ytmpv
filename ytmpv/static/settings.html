@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Settings · ytmpv</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/style.css?v=20261227-2">
+  <script src="/static/settings.js?v=20261227-2" defer></script>
+</head>
+<body class="downloads-body">
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/" aria-label="ytmpv home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5L8 5.5Z"/></svg>
+        </span>
+        <span class="brand-name">ytmpv</span>
+      </a>
+      <div class="topbar-actions">
+        <a class="downloads-back" href="/">Back to feeds</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="downloads-main">
+    <header class="downloads-head">
+      <div>
+        <p class="downloads-kicker">Account</p>
+        <h1>Settings</h1>
+        <p class="downloads-meta" id="settingsUser">Loading account…</p>
+      </div>
+    </header>
+    <div class="notice" id="settingsNotice" hidden></div>
+
+    <section class="settings-card">
+      <h2>YouTube cookies</h2>
+      <p class="settings-status" id="cookieStatus">Checking cookie status…</p>
+      <p class="settings-help">Upload a Netscape <code>cookies.txt</code> exported from a browser signed in to YouTube. The file is stored with mode 0600 and is used only for your account.</p>
+      <div class="settings-actions">
+        <input id="cookieFile" type="file" accept=".txt,text/plain">
+        <button class="small-button" id="uploadCookiesBtn" type="button">Upload cookies</button>
+        <button class="small-button danger" id="removeCookiesBtn" type="button">Remove cookies</button>
+      </div>
+    </section>
+
+    <section class="settings-card">
+      <h2>Session</h2>
+      <p class="settings-help">Signing out ends this browser session. Your downloads and cookies stay on the server.</p>
+      <div class="settings-actions">
+        <button class="small-button" id="logoutBtn" type="button">Sign out</button>
+      </div>
+    </section>
+  </main>
+
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+</body>
+</html>
