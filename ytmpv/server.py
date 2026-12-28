@@ -7,6 +7,7 @@ import hmac
 import json
 import mimetypes
 import re
+import sqlite3
 import threading
 import time
 import urllib.parse
@@ -28,9 +29,12 @@ from .auth import (
     create_session,
     delete_cookie_file,
     delete_session,
+    hash_password,
     lookup_session,
     user_auth,
     validate_cookie_text,
+    validate_password,
+    validate_username,
     verify_password,
     write_cookie_file,
 )
@@ -737,6 +741,12 @@ def create_app(config: AppConfig, db: Database | None = None) -> tuple[Flask, Ap
     def settings_page():
         return send_from_directory(STATIC_DIR, "settings.html")
 
+    @app.get("/admin/users")
+    def admin_users_page():
+        if not g.user or not g.user.get("is_admin"):
+            return redirect("/settings")
+        return send_from_directory(STATIC_DIR, "admin-users.html")
+
     @app.post("/api/auth/login")
     def login():
         origin = request.headers.get("Origin")
@@ -815,6 +825,150 @@ def create_app(config: AppConfig, db: Database | None = None) -> tuple[Flask, Ap
     @app.get("/api/status")
     def status():
         return _json_response(state.status(g.user))
+
+    def require_admin() -> Response | None:
+        if not g.user or not g.user.get("is_admin"):
+            return _json_error("Admin access required", HTTPStatus.FORBIDDEN)
+        return None
+
+    def user_payload(row: sqlite3.Row) -> dict[str, object]:
+        return {
+            "id": int(row["id"]),
+            "username": str(row["username"]),
+            "is_admin": bool(row["is_admin"]),
+            "disabled": row["disabled_at"] is not None,
+            "created_at": row["created_at"],
+        }
+
+    def fetch_user(user_id: int) -> sqlite3.Row | None:
+        with state.db.connection() as conn:
+            return conn.execute(
+                "SELECT id, username, is_admin, disabled_at, created_at FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+
+    @app.get("/api/admin/users")
+    def admin_list_users():
+        denied = require_admin()
+        if denied is not None:
+            return denied
+        with state.db.connection() as conn:
+            rows = conn.execute(
+                "SELECT id, username, is_admin, disabled_at, created_at FROM users ORDER BY username COLLATE NOCASE"
+            ).fetchall()
+        return _json_response({"users": [user_payload(row) for row in rows]})
+
+    @app.post("/api/admin/users")
+    def admin_create_user():
+        denied = require_admin()
+        if denied is not None:
+            return denied
+        try:
+            payload = _json_body()
+        except ValueError as exc:
+            return _json_error(str(exc), HTTPStatus.BAD_REQUEST)
+        try:
+            username = validate_username(str(payload.get("username", "")))
+            password = validate_password(str(payload.get("password", "")))
+        except ValueError as exc:
+            return _json_error(str(exc), HTTPStatus.BAD_REQUEST)
+        is_admin = bool(payload.get("is_admin", False))
+        now = time.time()
+        try:
+            with state.db.transaction() as conn:
+                conn.execute(
+                    "INSERT INTO users (username, password_hash, is_admin, created_at) VALUES (?, ?, ?, ?)",
+                    (username, hash_password(password), int(is_admin), now),
+                )
+                row = conn.execute(
+                    "SELECT id, username, is_admin, disabled_at, created_at FROM users WHERE username = ?",
+                    (username,),
+                ).fetchone()
+        except sqlite3.IntegrityError:
+            return _json_error("Username already exists", HTTPStatus.CONFLICT)
+        return _json_response({"user": user_payload(row)}, HTTPStatus.CREATED)
+
+    @app.post("/api/admin/users/<int:user_id>/disable")
+    def admin_disable_user(user_id: int):
+        denied = require_admin()
+        if denied is not None:
+            return denied
+        if user_id == current_user_id():
+            return _json_error("You cannot disable your own account", HTTPStatus.BAD_REQUEST)
+        now = time.time()
+        with state.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT id, username, is_admin, disabled_at, created_at FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+            if not row:
+                return _json_error("User not found", HTTPStatus.NOT_FOUND)
+            if row["is_admin"] and row["disabled_at"] is None:
+                remaining = conn.execute(
+                    "SELECT COUNT(*) AS count FROM users WHERE is_admin = 1 AND disabled_at IS NULL AND id != ?",
+                    (user_id,),
+                ).fetchone()["count"]
+                if int(remaining) == 0:
+                    return _json_error("At least one enabled admin is required", HTTPStatus.BAD_REQUEST)
+            conn.execute("UPDATE users SET disabled_at = ? WHERE id = ?", (now, user_id))
+            conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+            row = conn.execute(
+                "SELECT id, username, is_admin, disabled_at, created_at FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+        return _json_response({"user": user_payload(row)})
+
+    @app.post("/api/admin/users/<int:user_id>/enable")
+    def admin_enable_user(user_id: int):
+        denied = require_admin()
+        if denied is not None:
+            return denied
+        with state.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT id, username, is_admin, disabled_at, created_at FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+            if not row:
+                return _json_error("User not found", HTTPStatus.NOT_FOUND)
+            conn.execute("UPDATE users SET disabled_at = NULL WHERE id = ?", (user_id,))
+            row = conn.execute(
+                "SELECT id, username, is_admin, disabled_at, created_at FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+        return _json_response({"user": user_payload(row)})
+
+    @app.post("/api/admin/users/<int:user_id>/password")
+    def admin_reset_password(user_id: int):
+        denied = require_admin()
+        if denied is not None:
+            return denied
+        try:
+            payload = _json_body()
+        except ValueError as exc:
+            return _json_error(str(exc), HTTPStatus.BAD_REQUEST)
+        try:
+            password = validate_password(str(payload.get("password", "")))
+        except ValueError as exc:
+            return _json_error(str(exc), HTTPStatus.BAD_REQUEST)
+        with state.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT id, username, is_admin, disabled_at, created_at FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+            if not row:
+                return _json_error("User not found", HTTPStatus.NOT_FOUND)
+            conn.execute(
+                "UPDATE users SET password_hash = ? WHERE id = ?",
+                (hash_password(password), user_id),
+            )
+            conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+        return _json_response(
+            {
+                "ok": True,
+                "user": user_payload(row),
+                "logged_out": user_id == current_user_id(),
+            }
+        )
 
     @app.get("/api/me/cookies")
     def get_cookies():

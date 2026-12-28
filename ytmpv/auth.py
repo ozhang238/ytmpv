@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import secrets
 import time
 from dataclasses import dataclass
@@ -74,8 +75,23 @@ SESSION_COOKIE = "ytmpv_session"
 CSRF_COOKIE = "ytmpv_csrf"
 SESSION_TTL = 30 * 24 * 3600
 MAX_COOKIE_FILE_BYTES = 2_000_000
+USERNAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+MIN_PASSWORD_LENGTH = 8
 
 _hasher = PasswordHasher()
+
+
+def validate_username(username: str) -> str:
+    username = (username or "").strip()
+    if not USERNAME_RE.fullmatch(username):
+        raise ValueError("Username must be 1-64 characters: letters, digits, dot, underscore, hyphen")
+    return username
+
+
+def validate_password(password: str) -> str:
+    if not password or len(password) < MIN_PASSWORD_LENGTH:
+        raise ValueError(f"Password must be at least {MIN_PASSWORD_LENGTH} characters")
+    return password
 
 
 def hash_password(password: str) -> str:

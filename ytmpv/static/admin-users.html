@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Users · ytmpv</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/style.css?v=20261228-1">
+  <script src="/static/admin-users.js?v=20261228-1" defer></script>
+</head>
+<body class="downloads-body">
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/" aria-label="ytmpv home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5L8 5.5Z"/></svg>
+        </span>
+        <span class="brand-name">ytmpv</span>
+      </a>
+      <div class="topbar-actions">
+        <a class="downloads-back" href="/settings">Back to settings</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="downloads-main">
+    <header class="downloads-head">
+      <div>
+        <p class="downloads-kicker">Administration</p>
+        <h1>Users</h1>
+        <p class="downloads-meta" id="adminMeta">Loading users…</p>
+      </div>
+    </header>
+    <div class="notice" id="adminNotice" hidden></div>
+
+    <section class="settings-card">
+      <h2>Create user</h2>
+      <form class="admin-create-form" id="createUserForm">
+        <label>
+          <span>Username</span>
+          <input id="newUsername" name="username" autocomplete="off" maxlength="64" required>
+        </label>
+        <label>
+          <span>Password</span>
+          <input id="newPassword" name="password" type="password" autocomplete="new-password" minlength="8" required>
+        </label>
+        <label class="admin-checkbox">
+          <input id="newIsAdmin" type="checkbox">
+          <span>Admin</span>
+        </label>
+        <button class="small-button admin-submit" type="submit">Create user</button>
+      </form>
+    </section>
+
+    <section class="settings-card">
+      <h2>Existing users</h2>
+      <div class="admin-user-list" id="usersList" aria-live="polite">
+        <p class="settings-help">Loading users…</p>
+      </div>
+    </section>
+  </main>
+
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+</body>
+</html>

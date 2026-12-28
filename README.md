@@ -13,6 +13,7 @@ It is designed for a household server with a large media disk: ytmpv runs there 
 - Live download progress with speed, ETA, cancellation, and a downloads drawer.
 - Download management page at `/downloads` lists the current user's finished files (including playlist folders) with **Open**, **Play in mpv**, and **Delete** actions.
 - Settings page at `/settings` for uploading or removing the current user's YouTube cookies and signing out.
+- Admin user management page at `/admin/users` for admins to create users, reset passwords, and disable or enable accounts.
 - Finished downloads get stable stream paths based on their filename, not an ephemeral job ID, so links remain valid across server restarts.
 - Settings for sessions, feeds and caches are scoped per user. Signed stream URLs let external `mpv` fetch files without exposing the browser session.
 - File streaming at `/files/<url-encoded relative path>` with `GET` and `HEAD`, `Accept-Ranges: bytes`, `206 Partial Content`, `416 Range Not Satisfiable`, chunked transfer, and MIME types suitable for `mpv`.
@@ -40,7 +41,7 @@ Desktop client for **Play in mpv**:
 
 ## Run locally
 
-Create an admin account first. The CLI reads the password from the terminal or from stdin with `--password-stdin`:
+Create an admin account first. Passwords must be at least 8 characters. The CLI reads the password from the terminal or from stdin with `--password-stdin`:
 
 ```sh
 python3 -m ytmpv user add admin --admin --data-dir ./data --download-dir ./media
@@ -79,6 +80,8 @@ python3 -m ytmpv user disable USERNAME
 python3 -m ytmpv user enable USERNAME
 python3 -m ytmpv user import-cookies USERNAME FILE
 ```
+
+Admins can also open `/admin/users` in the web UI to create user accounts, reset passwords, and disable or enable accounts. The UI does not allow disabling your own account, and it prevents disabling the last enabled admin.
 
 Each user's YouTube cookies are stored under:
 
@@ -223,7 +226,7 @@ The old `ytmpv_sync.sh` SSH cookie-copy helper has been removed in favor of per-
 ## Notes and limitations
 
 - ytmpv remains intended for a tailnet/household deployment. Tailscale provides network access control, and local accounts separate users and their YouTube credentials.
-- There is no public signup, password reset email, MFA, or admin web UI yet; manage accounts with the CLI on the server.
+- There is no public signup, password reset email, or MFA. Bootstrap an admin via the CLI, then use `/admin/users` for day-to-day account management.
 - Personalized feeds depend on each user's cookie file. If a feed is empty, re-export and upload fresh cookies.
 - Download directory quotas and an admin UI for monitoring all users are not implemented yet.
 - Comments load on demand and can take several seconds for popular videos; reply threads are collapsed until expanded and capped at 1000 comments.

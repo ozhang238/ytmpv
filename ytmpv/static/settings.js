@@ -7,6 +7,7 @@ const elements = {
   cookieFile: $("#cookieFile"),
   uploadCookies: $("#uploadCookiesBtn"),
   removeCookies: $("#removeCookiesBtn"),
+  adminCard: $("#adminCard"),
   logout: $("#logoutBtn"),
   toasts: $("#toasts"),
 };
@@ -74,6 +75,7 @@ async function loadMe() {
     const data = await api("/api/me");
     const user = data.user;
     elements.user.textContent = `${user.username}${user.is_admin ? " · admin" : ""}`;
+    elements.adminCard.hidden = !user.is_admin;
     renderAuth(data.auth);
     setNotice(null);
   } catch (error) {

@@ -184,6 +184,89 @@ class ServerTests(unittest.TestCase):
         status, body = self.get("/settings")
         self.assertEqual(status, 200)
         self.assertIn(b"settings.js", body)
+        status, body = self.get("/admin/users")
+        self.assertEqual(status, 200)
+        self.assertIn(b"admin-users.js", body)
+
+    def test_admin_user_management(self):
+        status, body = self.get("/api/admin/users")
+        self.assertEqual(status, 200)
+        users = json.loads(body)["users"]
+        self.assertTrue(any(user["username"] == "admin" and user["is_admin"] for user in users))
+        self.assertTrue(all("password_hash" not in user for user in users))
+
+        bob_opener, bob_jar = self.login_as("bob")
+        status, payload = self.post(
+            "/api/admin/users",
+            {"username": "carol", "password": "carol-password", "is_admin": False},
+            opener=bob_opener,
+            jar=bob_jar,
+        )
+        self.assertEqual(status, 403)
+        request = urllib.request.Request(self.base + "/api/admin/users")
+        with self.assertRaises(urllib.error.HTTPError) as context:
+            bob_opener.open(request, timeout=5)
+        self.assertEqual(context.exception.code, 403)
+        context.exception.close()
+
+        status, payload = self.post(
+            "/api/admin/users",
+            {"username": "carol", "password": "short", "is_admin": False},
+        )
+        self.assertEqual(status, 400)
+        status, payload = self.post(
+            "/api/admin/users",
+            {"username": "../bad", "password": "carol-password", "is_admin": False},
+        )
+        self.assertEqual(status, 400)
+        status, payload = self.post(
+            "/api/admin/users",
+            {"username": "carol", "password": "carol-password", "is_admin": False},
+        )
+        self.assertEqual(status, 201)
+        carol_id = payload["user"]["id"]
+        self.addCleanup(self._delete_user, carol_id)
+        status, payload = self.post(
+            "/api/admin/users",
+            {"username": "carol", "password": "carol-password", "is_admin": False},
+        )
+        self.assertEqual(status, 409)
+
+        carol_opener, _ = self.login_as("carol", "carol-password")
+        status, payload = self.post(f"/api/admin/users/{carol_id}/disable", {})
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["user"]["disabled"])
+        request = urllib.request.Request(self.base + "/api/me")
+        with self.assertRaises(urllib.error.HTTPError) as context:
+            carol_opener.open(request, timeout=5)
+        self.assertEqual(context.exception.code, 401)
+        context.exception.close()
+        with self.assertRaises(urllib.error.HTTPError) as context:
+            self._login("carol", "carol-password", urllib.request.build_opener())
+        self.assertEqual(context.exception.code, 401)
+        context.exception.close()
+
+        status, payload = self.post(f"/api/admin/users/{carol_id}/enable", {})
+        self.assertEqual(status, 200)
+        self.assertFalse(payload["user"]["disabled"])
+
+        status, payload = self.post(
+            f"/api/admin/users/{carol_id}/password", {"password": "new-carol-password"}
+        )
+        self.assertEqual(status, 200)
+        self.assertFalse(payload["logged_out"])
+        with self.assertRaises(urllib.error.HTTPError) as context:
+            self._login("carol", "carol-password", urllib.request.build_opener())
+        self.assertEqual(context.exception.code, 401)
+        context.exception.close()
+        self.login_as("carol", "new-carol-password")
+
+        status, payload = self.post("/api/admin/users/1/disable", {})
+        self.assertEqual(status, 400)
+
+    def _delete_user(self, user_id):
+        with self.db.transaction() as conn:
+            conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
 
     def test_status(self):
         status, body = self.get("/api/status")

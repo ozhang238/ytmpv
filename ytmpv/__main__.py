@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 import getpass
 import os
-import re
 import secrets
 import signal
 import sys
@@ -13,17 +12,16 @@ from pathlib import Path
 
 from . import __version__
 from .auth import (
-    delete_cookie_file,
     hash_password,
     user_cookie_path,
+    validate_password,
+    validate_username,
     write_cookie_file,
 )
 from .db import Database
 from .downloads import DownloadWorker
 from .server import AppConfig, create_app
 from .ytdlp import Ytdlp
-
-USERNAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 
 def _default_data_dir() -> Path:
@@ -149,9 +147,7 @@ def _read_password(from_stdin: bool) -> str:
             raise ValueError("Passwords do not match")
     else:
         password = sys.stdin.readline().rstrip("\n")
-    if not password:
-        raise ValueError("Password must not be empty")
-    return password
+    return validate_password(password)
 
 
 def _find_user(db: Database, username: str):
@@ -247,9 +243,10 @@ def run_user(args: argparse.Namespace) -> int:
             print(f"{row['id']}\t{row['username']}{suffix}")
         return 0
 
-    username = (args.username or "").strip()
-    if not username or not USERNAME_RE.fullmatch(username):
-        print("ytmpv: invalid username", file=sys.stderr)
+    try:
+        username = validate_username(args.username or "")
+    except ValueError as exc:
+        print(f"ytmpv: {exc}", file=sys.stderr)
         return 1
 
     if action == "add":
