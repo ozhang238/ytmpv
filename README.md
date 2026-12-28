@@ -38,6 +38,7 @@ Desktop client for **Play in mpv**:
 
 - `mpv`
 - The `ytmpv-player` protocol handler registered for `x-scheme-handler/ytmpv` (managed in `~/nixconf`)
+- Optional: `ytmpv_sync` to read the local Zen/Firefox session and upload cookies (managed in `~/nixconf`)
 
 ## Run locally
 
@@ -91,7 +92,25 @@ Each user's YouTube cookies are stored under:
 <data-dir>/users/<user-id>/cookies.txt   # mode 0600, directory 0700
 ```
 
-Export cookies on a machine where you are signed in to YouTube:
+### Syncing cookies from the local browser
+
+The easiest path is the desktop helper (`ytmpv_sync` on the NixOS client), which reads the current Zen/Firefox browser profile directly and uploads the cookies to ytmpv. It runs on the machine where the browser is signed in, because a web page cannot read `youtube.com` cookies from another origin.
+
+```sh
+ytmpv_sync --username admin
+```
+
+It:
+1. Auto-detects the Zen profile (or accepts `--profile DIR`).
+2. Runs `yt-dlp --cookies-from-browser firefox:<profile>` to read the current YouTube session.
+3. Prompts for the ytmpv password, logs in, and uploads to `/api/me/cookies`.
+4. Deletes the temporary cookie file immediately.
+
+Use `--url https://...` to override the default runtime base URL and `--password-stdin` for non-interactive auth. It never prints or saves cookie contents locally.
+
+### Manual export
+
+If you prefer to export manually on any browser:
 
 ```sh
 yt-dlp \
@@ -207,7 +226,7 @@ The desktop handler is intentionally strict:
 - The service runs as the dedicated `ytmpv` system user. State lives in `/var/lib/ytmpv`; user files live under `/media/Youtube/users/<id>`.
 - `ytmpv_secret_key` is stored in `secrets/asa.yaml` and rendered to `/run/secrets/rendered/ytmpv.env`; it is never in the Nix store.
 - Tailscale Serve publishes the web UI over HTTPS on port `8443`.
-- `modules/features/desktop/ytmpv-client.nix` installs the `ytmpv-player` handler script and desktop entry and registers `x-scheme-handler/ytmpv` via `xdg.mime`.
+- `modules/features/desktop/ytmpv-client.nix` installs the `ytmpv-player` handler script, the `ytmpv_sync` cookie-sync helper, and the desktop entry, and registers `x-scheme-handler/ytmpv` via `xdg.mime`.
 
 ### Migrating the old single-user deployment
 
@@ -228,7 +247,7 @@ If the database already has users, no default admin is created. Run `sudo -u ytm
 
 Account management is available at `/admin/users` after signing in as an admin. `admin` / `admin` is a first-boot default only; change it immediately.
 
-The old `ytmpv_sync.sh` SSH cookie-copy helper has been removed in favor of per-user cookie uploads.
+The legacy `ytmpv_sync.sh` SSH copy into the shared `ozhang` home directory has been removed. Its replacement is the per-user `ytmpv_sync` helper described above, which authenticates as the selected ytmpv user and uploads to that user's account.
 
 ## Notes and limitations
 
