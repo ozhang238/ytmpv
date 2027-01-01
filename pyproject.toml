@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ytmpv"
+dynamic = ["version"]
+description = "Self-hosted YouTube feed, download, and streaming app"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [{ name = "ytmpv contributors" }]
+dependencies = [
+  "Flask",
+  "waitress",
+  "argon2-cffi",
+]
+
+[project.scripts]
+ytmpv = "ytmpv.__main__:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "ytmpv.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["ytmpv"]
+
+[tool.setuptools.package-data]
+ytmpv = ["static/*"]

@@ -33,13 +33,13 @@ Server:
 - A writable media download directory, e.g. `/media/Youtube`
 - A writable app data directory, e.g. `/var/lib/ytmpv`, containing SQLite state and per-user cookie files
 
-In the NixOS configuration these Python dependencies, `yt-dlp`, `ffmpeg`, and `deno` are packaged by the ytmpv module.
+In the Nix flake these Python dependencies, `yt-dlp`, `ffmpeg`, and `deno` are packaged and wrapped on the `ytmpv` executable's `PATH`.
 
 Desktop client for **Play in mpv/VLC**:
 
 - `mpv` or `vlc` (select the preferred player in Settings)
-- The `ytmpv-player` protocol handler registered for `x-scheme-handler/ytmpv` (managed in `~/nixconf`)
-- Optional: `ytmpv_sync` to read the local Zen/Firefox session and upload cookies (managed in `~/nixconf`)
+- The `ytmpv-player` protocol handler registered for `x-scheme-handler/ytmpv` (packaged by the flake as `ytmpv-player` and installed by `nixosModules.ytmpvClient`)
+- Optional: `ytmpv_sync` to read the local Zen/Firefox session and upload cookies (packaged by the flake as `ytmpv-sync` and installed by `nixosModules.ytmpvClient`)
 
 ## Run locally
 
@@ -209,6 +209,8 @@ The desktop handler is intentionally strict:
 - The handler launches the selected player (`mpv` by default, or VLC when chosen in Settings) detached with the validated HTTPS stream URL and title.
 - On mobile browsers, the Play button bypasses the desktop `ytmpv://` handler: iOS uses `vlc-x-callback://x-callback-url/stream?url=...` and Android uses `intent://...package=org.videolan.vlc;...`. VLC must be installed on the phone, and the phone must be on the tailnet; Android includes a browser fallback for when VLC is unavailable.
 
+Both desktop helpers in `client/` read the server origin from the file named by `YTMPV_BASE_URL_FILE` (default `/run/secrets/rendered/ytmpv-base-url`). `services.ytmpvClient.baseUrlFile` wraps the installed binaries to set that default while still allowing an environment override.
+
 **Copy URL** copies an absolute signed stream URL using the current origin.
 
 ## How it works
@@ -222,13 +224,87 @@ The desktop handler is intentionally strict:
 - The browser player uses YouTube's embedded player; **Watch** opens it. **Download** queues the video on the server.
 - There is no server-side player mode; the desktop protocol handler launches local `mpv` or VLC with a signed HTTPS URL.
 
+## Flake usage
+
+This repository is a flake, so it can be consumed as an input without copying
+the packaging derivation into the consuming configuration:
+
+```nix
+{
+  inputs.ytmpv = {
+    url = "github:YOUR_ACCOUNT/ytmpv"; # or git+ssh for a private repository
+    inputs.nixpkgs.follows = "nixpkgs";
+  };
+
+  outputs = { self, nixpkgs, ytmpv, ... }: {
+    nixosConfigurations.example = nixpkgs.lib.nixosSystem {
+      modules = [
+        ytmpv.nixosModules.default
+        ytmpv.nixosModules.ytmpvClient
+        ({ config, ... }: {
+          services.ytmpv = {
+            enable = true;
+            dataDir = "/var/lib/ytmpv";
+            downloadDir = "/media/Youtube";
+            environmentFile = config.sops.templates."ytmpv.env".path;
+          };
+          services.ytmpvClient = {
+            enable = true;
+            baseUrlFile = "/run/secrets/rendered/ytmpv-base-url";
+          };
+        })
+      ];
+    };
+  };
+}
+```
+
+Outputs:
+
+- `packages.<system>.default` / `packages.<system>.ytmpv`: the Python
+  application, wrapped with `Flask`, `waitress`, `argon2-cffi`, `yt-dlp`,
+  `ffmpeg`, and `deno` on its `PATH`.
+- `packages.<system>.ytmpv-player`: the `ytmpv://` protocol handler wrapper
+  (`mpv` and `vlc` included).
+- `packages.<system>.ytmpv-sync`: the `ytmpv_sync` cookie-sync wrapper
+  (`yt-dlp` included).
+- `nixosModules.default` (aliases `ytmpv` and `ytmpvServer`): the
+  `services.ytmpv` NixOS module. It creates the service user/group and
+  directories, and runs `ytmpv.service` plus `ytmpv-worker.service` with a
+  hardened systemd sandbox. Options include `package`, `user`, `group`,
+  `dataDir`, `downloadDir`, `tmpfilesRules`, `host`, `port`, `feedLimit`,
+  `maxWorkers`, `pollInterval`, `secureCookies`, `environmentFile`,
+  `extraEnvironment`, `extraPackages`, and `openFirewall`. Override
+  `tmpfilesRules` to change directory ownership/modes or to avoid touching the
+  base `downloadDir` when it is an externally managed mountpoint.
+- `nixosModules.ytmpvClient`: installs `ytmpv-player`, `ytmpv_sync`, the
+  desktop entry, and the `x-scheme-handler/ytmpv` MIME association via
+  `services.ytmpvClient`. Options are `playerPackage`, `syncPackage`, and
+  `baseUrlFile` (default `/run/secrets/rendered/ytmpv-base-url`).
+- `overlays.default`: adds `pkgs.ytmpv`, `pkgs.ytmpv-player`, and
+  `pkgs.ytmpv-sync`.
+- `checks.<system>.ytmpv` / `ytmpv-player` / `ytmpv-sync`: build the packages
+  and run the unit tests.
+
+`environmentFile` must point to a runtime-rendered file (for example a sops
+template), not a Nix store path, so `YTMPV_SECRET_KEY` stays out of the store.
+The module does not manage Tailscale Serve; keep that in the deployment
+configuration.
+
 ## NixOS deployment in `~/nixconf`
 
-- `modules/features/media/ytmpv-server.nix` packages ytmpv with Flask, Waitress, and argon2-cffi, runs `ytmpv.service` on `127.0.0.1:8765`, and runs `ytmpv-worker.service` for downloads.
-- The service runs as the dedicated `ytmpv` system user. State lives in `/var/lib/ytmpv`; user files live under `/media/Youtube/users/<id>`.
-- `ytmpv_secret_key` is stored in `secrets/asa.yaml` and rendered to `/run/secrets/rendered/ytmpv.env`; it is never in the Nix store.
+- `modules/features/services/ytmpv-server.nix` imports the flake's
+  `nixosModules.default`, enables `services.ytmpv` with the Asa paths, renders
+  `ytmpv.env` from sops, and runs `tailscale-serve-ytmpv` to publish the UI on
+  port `8443`.
+- The service runs as the dedicated `ytmpv` system user. State lives in
+  `/var/lib/ytmpv`; user files live under `/media/Youtube/users/<id>`.
+- `ytmpv_secret_key` is stored in `secrets/asa.yaml` and rendered to
+  `/run/secrets/rendered/ytmpv.env`; it is never in the Nix store.
 - Tailscale Serve publishes the web UI over HTTPS on port `8443`.
-- `modules/features/desktop/ytmpv-client.nix` installs the `ytmpv-player` handler script (bundling both `mpv` and VLC), the `ytmpv_sync` cookie-sync helper, and the desktop entry, and registers `x-scheme-handler/ytmpv` via `xdg.mime`.
+- `modules/features/desktop/ytmpv-client.nix` imports the flake's
+  `nixosModules.ytmpvClient` and enables `services.ytmpvClient`; the scripts
+  themselves live in this repository under `client/`.
 
 ### Migrating the old single-user deployment
 

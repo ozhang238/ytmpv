@@ -67,6 +67,7 @@ class DownloadWorkerTests(unittest.TestCase):
     def test_worker_completes_job_and_stores_relative_filename(self):
         import os
         import stat
+        import sys
         import time
 
         from ytmpv.db import Database
@@ -85,7 +86,7 @@ class DownloadWorkerTests(unittest.TestCase):
             )
         fake = root / "fake-yt-dlp"
         fake.write_text(
-            "#!/usr/bin/env python3\n"
+            f"#!{sys.executable}\n"
             "import sys\n"
             "from pathlib import Path\n"
             "args = sys.argv[1:]\n"

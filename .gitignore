@@ -7,3 +7,5 @@ cookies.txt
 downloads/
 *.part
 .DS_Store
+result
+result-*
